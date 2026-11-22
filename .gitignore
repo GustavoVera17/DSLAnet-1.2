@@ -1,0 +1,20 @@
+# Python cache and bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Environment and IDE files
+.venv/
+venv/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Temporary / dry-run / local datasets
+_dryrun/
+tmp/
+*.tmp
+CAVE_Raw/

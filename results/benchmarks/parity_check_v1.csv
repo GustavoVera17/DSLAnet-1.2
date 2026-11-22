@@ -1,0 +1,2 @@
+exp_name,split,eval_mode,params,size_mb,ms,fps,psnr,psnr_clamped,ssim,sam,psnr_400,psnr_450,psnr_550,psnr_650,psnr_680,psnr_690,psnr_700,min_pred,max_pred
+E1.0_v1_baseline,test_12,v1_patch,197304,0.7527,19.26,51.9,29.2922,29.3415,0.8622,14.1090,28.1895,32.9794,33.0294,29.0101,26.7165,26.0798,25.0169,-0.6130,1.6304
