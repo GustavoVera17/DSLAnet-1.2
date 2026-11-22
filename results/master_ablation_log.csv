@@ -1,0 +1,2 @@
+Variant,Blocks,Epoch,Params,Size_MB,Train_Loss,Val_PSNR_dB,Val_SSIM,Val_SAM_deg,Val_SAM_rad,Val_400,Val_550,Val_700,Learning_Rate
+baseline,4,20,76673,0.2925,0.006453,26.07,0.6853,31.24,0.5453,27.96,26.12,22.40,9.986997e-04
