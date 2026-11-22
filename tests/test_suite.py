@@ -3,9 +3,11 @@ import math
 import os
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
+import onnx
 import torch
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -88,30 +90,49 @@ class TestDSLAnet12Suite(unittest.TestCase):
         crf = get_cave_crf()
         physics = CASSiPhysicsV2(mask, crf)
 
-        for blocks in (4, 8, 12, 16, 20):
-            model = DSLAnetV2(
-                num_blocks=blocks,
-                use_spatcab=False,
-                use_speccab=True,
-                use_mask_init=True,
-                use_physics_feedback=True,
-                use_prism_dilation=True,
-                use_bn=False,
-                use_ste_clamp=True,
-                use_checkpoint=False,
-            )
-            n_params = sum(p.numel() for p in model.parameters())
-            size_mb = (n_params * 4.0) / (1024.0 ** 2)
-            self.assertLess(size_mb, 1.5, f"{blocks} blocks exceeded 1.5 MB: {size_mb:.4f} MB")
+        variants = [
+            ("baseline", False, False),
+            ("spatcab", True, False),
+            ("speccab", False, True),
+            ("fullcab", True, True),
+        ]
+        expected_cuts = {4: 0, 8: 1, 12: 2, 16: 3, 20: 4}
+        for vname, use_sp, use_sc in variants:
+            for blocks in (4, 8, 12, 16, 20):
+                model = DSLAnetV2(
+                    num_blocks=blocks,
+                    use_spatcab=use_sp,
+                    use_speccab=use_sc,
+                    use_mask_init=True,
+                    use_physics_feedback=True,
+                    use_prism_dilation=True,
+                    use_bn=False,
+                    use_ste_clamp=True,
+                    use_checkpoint=False,
+                    use_cab_residual=True,
+                    stage_mode="per_4",
+                )
+                n_params = sum(p.numel() for p in model.parameters())
+                size_mb = (n_params * 4.0) / (1024.0 ** 2)
+                self.assertLess(size_mb, 1.5, f"{vname} {blocks}b exceeded 1.5 MB: {size_mb:.4f} MB")
+                self.assertEqual(len(model.stage_cuts), expected_cuts[blocks])
 
-        model12 = DSLAnetV2(num_blocks=12, use_bn=False, use_ste_clamp=True)
+        model12 = DSLAnetV2(
+            num_blocks=12,
+            use_spatcab=True,
+            use_speccab=True,
+            use_bn=False,
+            use_ste_clamp=True,
+            use_cab_residual=True,
+            stage_mode="per_4",
+        )
         x = torch.rand(1, 31, 64, 64, dtype=torch.float32)
         cassi = physics.shift_forward(x)
         rgb = physics.project_rgb(x)
 
         out, aux = model12(cassi, rgb, physics, return_aux=True)
         self.assertEqual(tuple(out.shape), (1, 31, 64, 64))
-        self.assertGreaterEqual(len(aux), 1)
+        self.assertEqual(len(aux), 2)
         self.assertGreaterEqual(float(out.min()), 0.0)
         self.assertLessEqual(float(out.max()), 1.0)
 
@@ -193,6 +214,50 @@ class TestDSLAnet12Suite(unittest.TestCase):
         self.assertTrue(set(ds_tr.scene_names).isdisjoint(set(VAL_SCENES)))
         self.assertTrue(set(ds_tr.scene_names).isdisjoint(set(ds_t12.scene_names)))
         self.assertTrue(set(VAL_SCENES).isdisjoint(set(ds_t12.scene_names)))
+
+    def test_08_legacy_e2_checkpoint_compat(self):
+        from evaluate import build_model_from_args
+
+        cfg_path = os.path.join(REPO_ROOT, "results", "E2_final_800ep", "config.json")
+        ckpt_path = os.path.join(REPO_ROOT, "results", "E2_final_800ep", "weights", "best_model.pth")
+        self.assertTrue(os.path.exists(cfg_path))
+        self.assertTrue(os.path.exists(ckpt_path))
+
+        ns = SimpleNamespace(
+            config_json=cfg_path,
+            ckpt=ckpt_path,
+            model_type="v2",
+            blocks=None,
+            use_spatcab=None,
+            use_speccab=None,
+            use_ste_clamp=None,
+            use_mask_init=None,
+            use_physics_feedback=None,
+            use_prism_dilation=None,
+            use_bn=None,
+            use_cab_residual=None,
+            stage_mode=None,
+        )
+        device = torch.device("cpu")
+        model, resolved_type = build_model_from_args(ns, device)
+        self.assertEqual(resolved_type, "v2")
+        physics = CASSiPhysicsV2(get_standard_mask(256, seed=42), get_cave_crf()).to(device).eval()
+        with torch.no_grad():
+            pred = model(
+                torch.rand(1, 1, 256, 286, dtype=torch.float32),
+                torch.rand(1, 3, 256, 256, dtype=torch.float32),
+                physics,
+            )
+        self.assertEqual(tuple(pred.shape), (1, 31, 256, 256))
+        self.assertGreaterEqual(float(pred.min()), 0.0)
+        self.assertLessEqual(float(pred.max()), 1.0)
+
+    def test_09_onnx_models_valid(self):
+        for fname in ("dslanet_v2_fullcab_12blocks.onnx", "dslanet_v2_E2_final_800ep.onnx"):
+            onnx_path = os.path.join(REPO_ROOT, "onnx", fname)
+            self.assertTrue(os.path.exists(onnx_path), f"Missing ONNX file: {onnx_path}")
+            onnx_model = onnx.load(onnx_path)
+            onnx.checker.check_model(onnx_model)
 
 
 if __name__ == "__main__":

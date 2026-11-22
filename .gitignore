@@ -13,8 +13,9 @@ venv/
 .DS_Store
 Thumbs.db
 
-# Temporary / dry-run / local datasets
+# Temporary / dry-run / local datasets / detached logs
 _dryrun/
 tmp/
 *.tmp
+*.log
 CAVE_Raw/

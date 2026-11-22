@@ -54,31 +54,47 @@ where $\bar{\phi}$ normalizes the 31-band prism energy scale against RGB (`~16x`
 ### Architecture Diagram (`DSLAnetV2`)
 
 ```
-cassi_real [B,1,H,W+30] ──► norm_shift_back + mask + backproj_rgb ──► Mask-Aware Demix Stem (7x1 horiz + 3x3)
-rgb_real   [B,3,H,W]    ──► 3x3 + GELU Stem ─────────────────────────┘               │
-                                                                                     ▼
-           ┌─────────────────────────────────────────────────────────────────────────┐
-           │ 3-Stage Physics-Feedback Trunk (e.g., 12 blocks = 4 + 4 + 4 stages)    │
-           │  • BN-Free Spatial + Prism-Aligned Dilated Block (1x1 -> dw3x3 + d=[1,4])│
-           │  • SpecCABFast (1D Spectral Channel Attention) + Dual RGB/HSI Fusion    │
-           │  • Stage Boundary: Vectorized GAP Residuals (r_cassi, r_rgb) + Aux Head │
-           └─────────────────────────────────────────────────────────────────────────┘
-                                                                                     │
-                                                                                     ▼
-                                ste_clamp01(x_init + pred_delta) ──► Cube [0, 1]
+cassi_real [B,1,H,W+30] ──► (shift_back / phi_scale) + mask ──► Mask-Aware Demix Stem (3x3 + 1x31 horiz dw)
+rgb_real   [B,3,H,W]    ──► 3x3 Stem ─────────────────────────┘               │
+                                                                              ▼
+           ┌──────────────────────────────────────────────────────────────────┐
+           │ Multi-Stage Physics-Feedback Trunk (1..5 stages, cut every 4 blk)│
+           │  • RGB Branch: 3x3 + GELU + Residual SpatCABV2 (before γ, β)     │
+           │  • HSI Branch: Prism-Dilated dw3x3 (d=[1,2,4,8]) + FiLM (tanh γ) │
+           │                + 1x1 + SE + Residual SpecCABFast (18 params)     │
+           │  • Stage Boundary (every 4 blocks): GAP r_cassi & r_rgb + Aux    │
+           └──────────────────────────────────────────────────────────────────┘
+                                                                              │
+                                                                              ▼
+                                           ste_clamp01(out) ──► HSI Cube [0, 1]
+```
+
+### Visual Architecture Inspection in Netron (ONNX Opset 17)
+
+Self-contained ONNX graphs (with calibrated `mask`, `phi_scale`, and `CRF` physics buffers included) can be opened directly in **[Netron](https://netron.app)**:
+- **DSLAnet 1.2 Full-CAB 12-Block Sweep Graph (`use_cab_residual=True`, `stage_mode="per_4"`):** [`onnx/dslanet_v2_fullcab_12blocks.onnx`](onnx/dslanet_v2_fullcab_12blocks.onnx) (`1825.4 KB`, `onnx.checker` verified)
+- **Verified Trained Winner (`E2_final_800ep`, `32.31 dB` / `37.32 dB` TTFT):** [`onnx/dslanet_v2_E2_final_800ep.onnx`](onnx/dslanet_v2_E2_final_800ep.onnx) (`1744.2 KB`, `onnx.checker` verified)
+
+Regenerate both ONNX files cleanly anytime with:
+```powershell
+C:\CODE2026\.venv\Scripts\python.exe -B export_onnx.py
 ```
 
 ---
 
-## 3. Model Footprint & Depth Scaling (All Variants `< 1.5 MB` FP32)
+## 3. Model Footprint & 20-Model Depth/CAB Scaling (`4 Variants x 5 Depths`)
 
-| Blocks | `DSLAnet-1.1` Params | `DSLAnet-1.1` FP32 Size | **`DSLAnet 1.2 (v2.0)` Params** | **`DSLAnet 1.2 (v2.0)` FP32 Size** | `< 1.5 MB` Limit |
-| :---: | :---: | :---: | :---: | :---: | :---: |
-| **4 blocks** | 73,080 | 0.2788 MB | 77,754 | **0.2966 MB** | Pass |
-| **8 blocks** | 135,192 | 0.5157 MB | 142,215 | **0.5425 MB** | Pass |
-| **12 blocks** *(Verified Winner)* | 197,304 | 0.7527 MB | **205,667** | **0.7846 MB** | **Pass** |
-| **16 blocks** | 259,416 | 0.9896 MB | 269,119 | **1.0266 MB** | Pass |
-| **20 blocks** | 321,528 | 1.2265 MB | 332,571 | **1.2687 MB** | Pass |
+All 20 `DSLAnet 1.2` sweep variants (`use_cab_residual=True, stage_mode="per_4"`) remain strictly under `1.34 MB` in FP32:
+
+| Blocks | Stages | `baseline` | `spatcab` | `speccab` | `fullcab` | `< 1.5 MB` Limit |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **4 blocks** | 1 | 76,673 (`0.2925 MB`) | 79,681 (`0.3040 MB`) | 76,869 (`0.2932 MB`) | 79,877 (`0.3047 MB`) | Pass |
+| **8 blocks** | 2 | 141,062 (`0.5381 MB`) | 147,078 (`0.5611 MB`) | 141,454 (`0.5396 MB`) | 147,470 (`0.5626 MB`) | Pass |
+| **12 blocks** | 3 | 205,451 (`0.7837 MB`) | 214,475 (`0.8182 MB`) | 206,039 (`0.7860 MB`) | 215,063 (`0.8204 MB`) | Pass |
+| **16 blocks** | 4 | 269,840 (`1.0294 MB`) | 281,872 (`1.0753 MB`) | 270,624 (`1.0323 MB`) | 282,656 (`1.0782 MB`) | Pass |
+| **20 blocks** | 5 | 334,229 (`1.2750 MB`) | 349,269 (`1.3324 MB`) | 335,209 (`1.2787 MB`) | 350,249 (`1.3361 MB`) | Pass |
+
+*(Baseline `DSLAnet-1.1` spanned `0.2788–1.2265 MB`, while verified 12-block winner `E2_final_800ep` uses `205,667` params = `0.7846 MB`.)*
 
 > By comparison, single-scene deep image prior / iterative methods such as **Xie et al. (2022) `HRNet-W32`** require **118.2 MB** (`~150x` larger) and slow iterative optimization for every image, whereas **DSLAnet 1.2** reconstructs in **`0.785 MB`** at **`85–103 FPS`** instantaneously, with optional 50–200 step closed-loop TTFT for near-ground-truth accuracy.
 
@@ -154,17 +170,21 @@ DSLAnet-1.2/
 │   ├── IMPLEMENTATION_PLAN.md    # Architecture, telemetry contract & queued depth-sweep roadmap
 │   ├── ABLATION_FORENSICS_REPORT.md
 │   └── VISUAL_GALLERY.md
+├── onnx/
+│   ├── dslanet_v2_fullcab_12blocks.onnx  # Opset-17 Netron graph (residual CAB + per-4 stages)
+│   └── dslanet_v2_E2_final_800ep.onnx    # Exported graph from verified E2_final_800ep weights
 ├── results/
 │   ├── E2_final_800ep/           # Verified 12-block winner (0.785 MB, best_model.pth, config, summary, history)
 │   ├── benchmarks/               # Verified JSON & CSV evaluation tables (val_4, test_12, test_11, TTFT)
 │   └── figures/                  # High-res English diagnostic & comparison PNGs
 ├── tests/
-│   └── test_suite.py             # 7-test verification suite (physics parity, size bounds, logger, dashboard, splits)
-├── train.py                      # Self-supervised trainer with telemetry & --dry_run
+│   └── test_suite.py             # 9-test verification suite (physics, 20-model sizes, ONNX, logger, splits)
+├── train.py                      # Self-supervised trainer with telemetry, master_ablation_log & --dry_run
 ├── evaluate.py                   # FP32 benchmark & per-band evaluator
 ├── refine_ttft.py                # Closed-loop zero-GT Test-Time Fine-Tuning
+├── export_onnx.py                # Exports self-contained ONNX models for Netron inspection
 ├── plot_summary.py               # Reproduces all English figures & per-scene CSV
-└── orchestrator.ps1              # Queued depth sweep script (4, 8, 12, 16, 20 blocks)
+└── orchestrator.ps1              # 20-model ablation sweep (4 variants x 5 depths x 400ep) with auto-resume
 ```
 
 ### Verification & Evaluation Commands

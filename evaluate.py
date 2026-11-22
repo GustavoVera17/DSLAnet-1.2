@@ -63,6 +63,10 @@ def build_model_from_args(args, device: torch.device):
         args.use_prism_dilation if args.use_prism_dilation is not None else cfg.get("use_prism_dilation", True)
     )
     use_bn = args.use_bn if args.use_bn is not None else cfg.get("use_bn", False)
+    use_cab_residual = (
+        args.use_cab_residual if args.use_cab_residual is not None else cfg.get("use_cab_residual", False)
+    )
+    stage_mode = args.stage_mode if args.stage_mode is not None else cfg.get("stage_mode", "legacy")
     unfold_stride = cfg.get("unfold_stride", 1)
 
     if model_type == "v1":
@@ -93,6 +97,8 @@ def build_model_from_args(args, device: torch.device):
             use_ste_clamp=use_ste_clamp,
             use_checkpoint=False,
             unfold_stride=unfold_stride,
+            use_cab_residual=use_cab_residual,
+            stage_mode=stage_mode,
         )
     else:
         raise ValueError(f"Unsupported model_type: {model_type}")
@@ -220,6 +226,8 @@ def main():
     parser.add_argument("--use_physics_feedback", type=parse_bool_arg, default=None)
     parser.add_argument("--use_prism_dilation", type=parse_bool_arg, default=None)
     parser.add_argument("--use_bn", type=parse_bool_arg, default=None)
+    parser.add_argument("--use_cab_residual", type=parse_bool_arg, default=None)
+    parser.add_argument("--stage_mode", type=str, default=None, choices=["per_4", "legacy"])
     parser.add_argument("--split", type=str, default="val_4", choices=["val_4", "test_12", "test_11"])
     parser.add_argument("--eval_mode", type=str, default="quadrants", choices=["quadrants", "v1_patch"])
     parser.add_argument(

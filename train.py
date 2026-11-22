@@ -46,6 +46,7 @@ def set_seed(seed: int) -> None:
 def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Self-supervised DSLAnet 1.2 trainer (zero ground truth in loss)")
     parser.add_argument("--exp_name", type=str, required=True)
+    parser.add_argument("--variant", type=str, default=None, choices=["baseline", "spatcab", "speccab", "fullcab"])
     parser.add_argument("--arch", type=str, default="v2", choices=["v1_fast", "v2"])
     parser.add_argument("--blocks", type=int, default=12)
     parser.add_argument("--epochs", type=int, default=800)
@@ -70,6 +71,10 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--use_spatcab", action="store_true", default=False)
     parser.add_argument("--use_speccab", dest="use_speccab", action="store_true", default=True)
     parser.add_argument("--no_speccab", dest="use_speccab", action="store_false")
+    parser.add_argument("--use_cab_residual", dest="use_cab_residual", action="store_true", default=True)
+    parser.add_argument("--no_cab_residual", dest="use_cab_residual", action="store_false")
+    parser.add_argument("--stage_mode", type=str, default="per_4", choices=["per_4", "legacy"])
+    parser.add_argument("--max_size_mb", type=float, default=2.5)
     parser.add_argument("--unfold_stride", type=int, default=1)
     parser.add_argument("--aux_weight", type=float, default=0.25)
     parser.add_argument("--use_checkpoint", action="store_true", default=False)
@@ -84,6 +89,46 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--git_branch", type=str, default="main")
     parser.add_argument("--dry_run", action="store_true", help="Fast synthetic smoke test without modifying results/")
     return parser.parse_args()
+
+
+def resolve_variant_args(args: argparse.Namespace) -> str:
+    if args.variant is not None:
+        args.use_spatcab = args.variant in ("spatcab", "fullcab")
+        args.use_speccab = args.variant in ("speccab", "fullcab")
+        return args.variant
+    if args.use_spatcab and args.use_speccab:
+        return "fullcab"
+    if args.use_spatcab:
+        return "spatcab"
+    if args.use_speccab:
+        return "speccab"
+    return "baseline"
+
+
+def append_master_ablation_row(master_csv: str, row: dict) -> None:
+    fields = [
+        "Variant",
+        "Blocks",
+        "Epoch",
+        "Params",
+        "Size_MB",
+        "Train_Loss",
+        "Val_PSNR_dB",
+        "Val_SSIM",
+        "Val_SAM_deg",
+        "Val_SAM_rad",
+        "Val_400",
+        "Val_550",
+        "Val_700",
+        "Learning_Rate",
+    ]
+    os.makedirs(os.path.dirname(os.path.abspath(master_csv)), exist_ok=True)
+    write_hdr = not os.path.exists(master_csv) or os.path.getsize(master_csv) == 0
+    with open(master_csv, "a", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        if write_hdr:
+            w.writeheader()
+        w.writerow(row)
 
 
 def build_model(args: argparse.Namespace, device: torch.device) -> torch.nn.Module:
@@ -107,6 +152,8 @@ def build_model(args: argparse.Namespace, device: torch.device) -> torch.nn.Modu
             use_ste_clamp=args.use_ste_clamp,
             use_checkpoint=args.use_checkpoint,
             unfold_stride=args.unfold_stride,
+            use_cab_residual=args.use_cab_residual,
+            stage_mode=args.stage_mode,
         )
     return model.to(device)
 
@@ -115,7 +162,11 @@ def sync_git_results(exp_dir: str, exp_name: str, epoch: int, branch: str = "mai
     """Non-fatal helper that commits and pushes experiment telemetry every git_push_interval epochs."""
     try:
         rel_dir = os.path.relpath(exp_dir, REPO_ROOT)
-        subprocess.run(["git", "-C", REPO_ROOT, "add", rel_dir], check=True, capture_output=True, text=True)
+        paths_to_add = [rel_dir]
+        master_csv = os.path.join(REPO_ROOT, "results", "master_ablation_log.csv")
+        if os.path.exists(master_csv):
+            paths_to_add.append(os.path.relpath(master_csv, REPO_ROOT))
+        subprocess.run(["git", "-C", REPO_ROOT, "add", *paths_to_add], check=True, capture_output=True, text=True)
         diff_chk = subprocess.run(["git", "-C", REPO_ROOT, "diff", "--cached", "--quiet"], capture_output=True)
         if diff_chk.returncode == 0:
             return
@@ -173,7 +224,7 @@ def evaluate_val(
     }
 
 
-def run_dry_run(args: argparse.Namespace, device: torch.device) -> None:
+def run_dry_run(args: argparse.Namespace, device: torch.device, variant_name: str) -> None:
     """Fast synthetic end-to-end verification (forward, backward, CSVLogger, Dashboard, checkpoint)."""
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_tf32 = False
@@ -192,8 +243,8 @@ def run_dry_run(args: argparse.Namespace, device: torch.device) -> None:
 
     n_params = sum(p.numel() for p in model.parameters())
     size_mb = (n_params * 4.0) / (1024.0 ** 2)
-    if size_mb >= 1.5:
-        raise ValueError(f"Model exceeds 1.5 MB strict limit: {size_mb:.4f} MB")
+    if size_mb >= args.max_size_mb:
+        raise ValueError(f"Model exceeds {args.max_size_mb:.2f} MB limit: {size_mb:.4f} MB")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     gt_syn = torch.rand(2, 31, 256, 256, device=device, dtype=torch.float32)
@@ -251,13 +302,14 @@ def run_dry_run(args: argparse.Namespace, device: torch.device) -> None:
         assert os.path.exists(ckpt_path), "checkpoint missing"
 
     print(
-        f"[DRY_RUN OK] arch={args.arch} blocks={args.blocks} params={n_params:,} ({size_mb:.4f} MB < 1.5 MB) | "
+        f"[DRY_RUN OK] variant={variant_name} arch={args.arch} blocks={args.blocks} params={n_params:,} ({size_mb:.4f} MB < {args.max_size_mb:.2f} MB) | "
         f"loss={float(loss_t.item()):.6f} | Val_SAM_rad={row['Val_SAM_rad']} | device={device.type}"
     )
 
 
 def main() -> None:
     args = get_args()
+    variant_name = resolve_variant_args(args)
     set_seed(args.seed)
 
     torch.backends.cudnn.allow_tf32 = False
@@ -265,7 +317,7 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     if args.dry_run:
-        run_dry_run(args, device)
+        run_dry_run(args, device, variant_name)
         return
 
     exp_dir = os.path.join(REPO_ROOT, "results", args.exp_name)
@@ -305,10 +357,11 @@ def main() -> None:
 
     n_params = sum(p.numel() for p in model.parameters())
     size_mb = (n_params * 4.0) / (1024.0 ** 2)
-    if size_mb >= 1.5:
-        raise ValueError(f"Model exceeds 1.5 MB strict limit: {size_mb:.4f} MB")
+    if size_mb >= args.max_size_mb:
+        raise ValueError(f"Model exceeds {args.max_size_mb:.2f} MB limit: {size_mb:.4f} MB")
 
     config_dict = vars(args).copy()
+    config_dict["variant"] = variant_name
     config_dict["params"] = int(n_params)
     config_dict["size_mb"] = float(size_mb)
     with open(os.path.join(exp_dir, "config.json"), "w", encoding="utf-8") as f:
@@ -471,6 +524,28 @@ def main() -> None:
                 history=csv_logger.get_history(),
                 scene_name=scene_lbl,
                 band_idx=15,
+            )
+
+        if epoch % args.dash_interval == 0 or epoch == args.epochs:
+            master_csv = os.path.join(REPO_ROOT, "results", "master_ablation_log.csv")
+            append_master_ablation_row(
+                master_csv,
+                {
+                    "Variant": variant_name,
+                    "Blocks": args.blocks,
+                    "Epoch": epoch,
+                    "Params": n_params,
+                    "Size_MB": f"{size_mb:.4f}",
+                    "Train_Loss": f"{ep_lt:.6f}",
+                    "Val_PSNR_dB": f"{last_val_res['val_psnr']:.2f}",
+                    "Val_SSIM": f"{last_val_res['val_ssim']:.4f}",
+                    "Val_SAM_deg": f"{last_val_res['val_sam']:.2f}",
+                    "Val_SAM_rad": f"{last_val_res['val_sam_rad']:.4f}",
+                    "Val_400": f"{last_val_res['val_400']:.2f}",
+                    "Val_550": f"{last_val_res['val_550']:.2f}",
+                    "Val_700": f"{last_val_res['val_700']:.2f}",
+                    "Learning_Rate": f"{current_lr:.6e}",
+                },
             )
 
         if epoch == 1 or epoch % 20 == 0 or epoch == args.epochs:

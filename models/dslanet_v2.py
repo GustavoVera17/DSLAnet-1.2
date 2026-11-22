@@ -182,7 +182,7 @@ class DSLAnetV1Fast(nn.Module):
 
 
 class ABACBlockV2(nn.Module):
-    """DSLAnet 2.0 dual-branch block with horizontal prism dilation, LayerScale, and stage aux RGB."""
+    """DSLAnet 2.0 dual-branch block with horizontal prism dilation, LayerScale, residual CAB, and stage aux RGB."""
 
     def __init__(
         self,
@@ -194,6 +194,7 @@ class ABACBlockV2(nn.Module):
         use_physics_feedback: bool = True,
         use_prism_dilation: bool = True,
         use_bn: bool = False,
+        use_cab_residual: bool = True,
     ):
         super().__init__()
         self.block_idx = block_idx
@@ -201,13 +202,16 @@ class ABACBlockV2(nn.Module):
         self.use_speccab = use_speccab
         self.use_physics_feedback = use_physics_feedback
         self.use_bn = use_bn
+        self.use_cab_residual = use_cab_residual
 
         rgb_in_ch = ch_rgb + (3 if use_physics_feedback else 1)
         self.rgb_conv1 = nn.Conv2d(rgb_in_ch, ch_rgb, kernel_size=3, padding=1, padding_mode="reflect")
         self.rgb_act = nn.GELU() if not use_bn else nn.LeakyReLU(0.2, inplace=True)
         self.rgb_conv2 = nn.Conv2d(ch_rgb, ch_rgb, kernel_size=3, padding=1, padding_mode="reflect")
         if self.use_spatcab:
-            self.spatial_scab = SpatCABV2(ch_rgb)
+            self.spatial_scab = SpatCABV2(ch_rgb, bias=(use_cab_residual and not use_bn))
+            if self.use_cab_residual:
+                self.spat_scale = nn.Parameter(torch.full((1, ch_rgb, 1, 1), 0.2))
 
         self.gamma_conv = nn.Conv2d(ch_rgb, ch_hsi, kernel_size=3, padding=1)
         self.beta_conv = nn.Conv2d(ch_rgb, ch_hsi, kernel_size=3, padding=1)
@@ -230,6 +234,8 @@ class ABACBlockV2(nn.Module):
         self.se = SEBlockV2(ch_hsi, reduction=4)
         if self.use_speccab:
             self.spectral_scab = SpecCABFast(ch_hsi)
+            if self.use_cab_residual:
+                self.spec_scale = nn.Parameter(torch.full((1, ch_hsi, 1, 1), 0.2))
 
         if not self.use_bn:
             self.res_scale = nn.Parameter(torch.full((1, ch_hsi, 1, 1), 0.2))
@@ -248,6 +254,8 @@ class ABACBlockV2(nn.Module):
         rgb_fused = torch.cat([feat_rgb, aux_rgb], dim=1)
         out_rgb = self.rgb_act(self.rgb_conv1(rgb_fused))
         out_rgb = self.rgb_conv2(out_rgb)
+        if self.use_spatcab and self.use_cab_residual:
+            out_rgb = out_rgb + self.spat_scale * self.spatial_scab(self.rgb_act(out_rgb))
 
         gamma = self.gamma_conv(out_rgb)
         beta = self.beta_conv(out_rgb)
@@ -262,14 +270,17 @@ class ABACBlockV2(nn.Module):
         out_hsi = self.hsi_pointwise(out_hsi)
         out_hsi = self.se(out_hsi)
         if self.use_speccab:
-            out_hsi = self.spectral_scab(out_hsi)
+            if self.use_cab_residual:
+                out_hsi = out_hsi + self.spec_scale * self.spectral_scab(out_hsi)
+            else:
+                out_hsi = self.spectral_scab(out_hsi)
 
         if self.use_bn:
             feat_hsi_final = feat_hsi + out_hsi
         else:
             feat_hsi_final = feat_hsi + self.res_scale * out_hsi
 
-        if self.use_spatcab:
+        if self.use_spatcab and not self.use_cab_residual:
             out_rgb = self.spatial_scab(out_rgb)
         if self.use_bn:
             feat_rgb_final = res_rgb + out_rgb
@@ -296,13 +307,19 @@ class DSLAnetV2(nn.Module):
         use_ste_clamp: bool = True,
         use_checkpoint: bool = False,
         unfold_stride: int = 1,
+        use_cab_residual: bool = True,
+        stage_mode: str = "per_4",
     ):
         super().__init__()
         del unfold_stride  # Retained in signature for config backward compatibility
+        if stage_mode not in ("per_4", "legacy"):
+            raise ValueError(f"Unsupported stage_mode: {stage_mode}")
         self.use_mask_init = use_mask_init
         self.use_physics_feedback = use_physics_feedback
         self.use_ste_clamp = use_ste_clamp
         self.use_checkpoint = use_checkpoint
+        self.use_cab_residual = use_cab_residual
+        self.stage_mode = stage_mode
 
         if self.use_mask_init:
             self.head_proj = nn.Conv2d(num_bands + 1, num_bands, kernel_size=3, padding=1, padding_mode="reflect")
@@ -336,11 +353,14 @@ class DSLAnetV2(nn.Module):
                 use_physics_feedback=use_physics_feedback,
                 use_prism_dilation=use_prism_dilation,
                 use_bn=use_bn,
+                use_cab_residual=use_cab_residual,
             )
             for idx in range(num_blocks)
         ])
 
-        if num_blocks >= 6:
+        if stage_mode == "per_4":
+            self.stage_cuts = list(range(3, num_blocks - 1, 4))
+        elif num_blocks >= 6:
             self.stage_cuts = [num_blocks // 3 - 1, (2 * num_blocks) // 3 - 1]
         elif num_blocks >= 4:
             self.stage_cuts = [num_blocks // 2 - 1]

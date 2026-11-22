@@ -32,6 +32,8 @@ def get_cave_crf() -> np.ndarray:
 
 def ste_clamp01(x: torch.Tensor) -> torch.Tensor:
     """Clamp predictions to physical reflectance [0, 1] with straight-through gradients."""
+    if not torch.is_grad_enabled():
+        return x.clamp(0.0, 1.0)
     return x + (x.clamp(0.0, 1.0) - x).detach()
 
 
