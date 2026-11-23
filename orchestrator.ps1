@@ -46,6 +46,26 @@ function Sync-GitSafe {
     }
 }
 
+function Invoke-EvalWithRetry {
+    param(
+        [string]$ExpName,
+        [string]$CkptPath,
+        [string]$CfgPath,
+        [string]$Split,
+        [string]$EvalMode,
+        [string]$OutCsv
+    )
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        & $PythonExe -B evaluate.py --exp_name $ExpName --ckpt $CkptPath --config_json $CfgPath --split $Split --eval_mode $EvalMode --out_csv $OutCsv
+        if ($LASTEXITCODE -eq 0) { return }
+        if ($attempt -eq 1) {
+            Write-Warning "Eval $Split/$EvalMode failed transiently on $ExpName (exit $LASTEXITCODE); retrying after 5s..."
+            Start-Sleep -Seconds 5
+        }
+    }
+    throw "Evaluation $Split/$EvalMode failed on $ExpName after retry"
+}
+
 $TotalModels = $Variants.Count * $Depths.Count
 $Index = 0
 
@@ -95,15 +115,11 @@ foreach ($V in $Variants) {
         & $PythonExe @TrainArgs
         if ($LASTEXITCODE -ne 0) { throw "Training failed on $ExpName (exit $LASTEXITCODE)" }
 
+        Start-Sleep -Seconds 3
         Write-Host "[$Index/$TotalModels] [EVAL] Evaluating $ExpName on sealed fortest splits..." -ForegroundColor Green
-        & $PythonExe -B evaluate.py --exp_name $ExpName --ckpt $CkptPath --config_json $CfgPath --split test_12 --eval_mode v1_patch --out_csv $SweepCsv
-        if ($LASTEXITCODE -ne 0) { throw "Evaluation test_12/v1_patch failed on $ExpName" }
-
-        & $PythonExe -B evaluate.py --exp_name $ExpName --ckpt $CkptPath --config_json $CfgPath --split test_11 --eval_mode v1_patch --out_csv $SweepCsv
-        if ($LASTEXITCODE -ne 0) { throw "Evaluation test_11/v1_patch failed on $ExpName" }
-
-        & $PythonExe -B evaluate.py --exp_name $ExpName --ckpt $CkptPath --config_json $CfgPath --split test_12 --eval_mode quadrants --out_csv $SweepCsv
-        if ($LASTEXITCODE -ne 0) { throw "Evaluation test_12/quadrants failed on $ExpName" }
+        Invoke-EvalWithRetry -ExpName $ExpName -CkptPath $CkptPath -CfgPath $CfgPath -Split "test_12" -EvalMode "v1_patch" -OutCsv $SweepCsv
+        Invoke-EvalWithRetry -ExpName $ExpName -CkptPath $CkptPath -CfgPath $CfgPath -Split "test_11" -EvalMode "v1_patch" -OutCsv $SweepCsv
+        Invoke-EvalWithRetry -ExpName $ExpName -CkptPath $CkptPath -CfgPath $CfgPath -Split "test_12" -EvalMode "quadrants" -OutCsv $SweepCsv
 
         Sync-GitSafe -Message "results: completed $ExpName (${Epochs}ep + fortest eval)"
 
