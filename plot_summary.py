@@ -489,6 +489,66 @@ def export_per_scene_csv() -> str:
     return out_csv
 
 
+def plot_sweep_20_scaling() -> str:
+    """Plot the completed 20-model ablation sweep (4 variants x 5 depths) on sealed fortest (test_12)."""
+    sweep_csv = os.path.join(BENCH_DIR, "sweep_20models_fortest.csv")
+    if not os.path.exists(sweep_csv):
+        return ""
+    rows = {}
+    with open(sweep_csv, "r", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            if r["split"] == "test_12" and r["eval_mode"] == "v1_patch":
+                rows[r["exp_name"]] = r
+
+    e1_ref = load_json(os.path.join(BENCH_DIR, "E1.0_v1_baseline_test_12_v1_patch.json"))["summary"]
+    depths = [4, 8, 12, 16, 20]
+    variants = [
+        ("baseline", "Baseline (v2 trunk)", "#64748b", "o-"),
+        ("spatcab", "SpatCAB Residual", "#d97706", "s--"),
+        ("speccab", "SpecCABFast Residual", "#2563eb", "^-"),
+        ("fullcab", "FullCAB (Spat + Spec)", "#059669", "D-"),
+    ]
+
+    fig, axes = plt.subplots(1, 3, figsize=(16.5, 5.2), dpi=150)
+
+    for vkey, label, color, fmt in variants:
+        psnrs = [float(rows[f"{vkey}_{b}blocks"]["psnr"]) for b in depths]
+        sams = [float(rows[f"{vkey}_{b}blocks"]["sam"]) for b in depths]
+        p700 = [float(rows[f"{vkey}_{b}blocks"]["psnr_700"]) for b in depths]
+        axes[0].plot(depths, psnrs, fmt, lw=2.2, markersize=6, color=color, label=label)
+        axes[1].plot(depths, sams, fmt, lw=2.2, markersize=6, color=color, label=label)
+        axes[2].plot(depths, p700, fmt, lw=2.2, markersize=6, color=color, label=label)
+
+    axes[0].axhline(e1_ref["psnr"], color="#dc2626", ls=":", lw=1.6, label=f"v1.1 12b Ref ({e1_ref['psnr']:.2f} dB)")
+    axes[1].axhline(e1_ref["sam"], color="#dc2626", ls=":", lw=1.6, label=f"v1.1 12b Ref ({e1_ref['sam']:.2f}°)")
+    axes[2].axhline(e1_ref["psnr_700"], color="#dc2626", ls=":", lw=1.6, label=f"v1.1 12b Ref ({e1_ref['psnr_700']:.2f} dB)")
+
+    titles = [
+        ("Global PSNR vs. Depth (Higher is Better)", "PSNR (dB)"),
+        ("Spectral Angle SAM vs. Depth (Lower is Better)", "SAM (degrees)"),
+        ("Extreme 700 nm Band vs. Depth (Higher is Better)", "PSNR at 700 nm (dB)"),
+    ]
+    for ax, (title, ylabel) in zip(axes, titles):
+        ax.set_title(title, fontsize=11, fontweight="bold")
+        ax.set_xlabel("Number of ABAC Blocks", fontsize=10.5)
+        ax.set_ylabel(ylabel, fontsize=10.5)
+        ax.set_xticks(depths)
+        ax.grid(True, linestyle=":", alpha=0.6)
+        ax.legend(fontsize=8.5, framealpha=0.92)
+
+    fig.suptitle(
+        "DSLAnet 1.2 Full 20-Model Depth & CAB Scaling Sweep — Sealed fortest (12 Scenes, 256x256, 400 Epochs Each)",
+        fontsize=13,
+        fontweight="bold",
+    )
+    plt.tight_layout(rect=[0, 0, 1, 0.93])
+    out_path = os.path.join(FIG_DIR, "sweep_20models_scaling.png")
+    plt.savefig(out_path)
+    plt.close()
+    print(f"Saved {out_path}")
+    return out_path
+
+
 if __name__ == "__main__":
     os.makedirs(FIG_DIR, exist_ok=True)
     plot_psnr_by_wavelength()
@@ -496,4 +556,5 @@ if __name__ == "__main__":
     plot_visual_comparison()
     plot_training_curves_800ep()
     plot_sample_dashboard_preview()
+    plot_sweep_20_scaling()
     export_per_scene_csv()

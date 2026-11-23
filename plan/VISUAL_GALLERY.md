@@ -36,6 +36,14 @@ Self-supervised CASSI/RGB consistency losses alongside monotonic convergence of 
 
 ## 5. Standard `2x4` Remote Diagnostic Dashboard Preview (`utils/dashboard.py`)
 
-In future training runs queued via `orchestrator.ps1` / `train.py`, an updated `2x4` dashboard like the one below is rendered automatically every 20 epochs and pushed to GitHub alongside `trainlog.csv` (updated every epoch) and model weights (saved every 50 epochs).
+Each training run renders an updated `2x4` dashboard every 20 epochs alongside `trainlog.csv` (updated every epoch) and model weights (saved every 50 epochs).
 
 ![Sample Dashboard Preview](../results/figures/sample_dashboard_preview.png)
+
+---
+
+## 6. Completed 20-Model Depth & CAB Scaling Sweep (`fortest`, 12 Scenes, 400 Epochs)
+
+Across all 4 architectural variants (`baseline`, `spatcab`, `speccab`, `fullcab`), depth scaling from `4` to `20` blocks eliminates the `DSLAnet-1.1` collapse cleanly while staying below `1.34 MB` FP32.
+
+![20-Model Depth & CAB Scaling Sweep](../results/figures/sweep_20models_scaling.png)
