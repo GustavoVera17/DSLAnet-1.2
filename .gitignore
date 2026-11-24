@@ -19,3 +19,19 @@ tmp/
 *.tmp
 *.log
 CAVE_Raw/
+
+# Paper build intermediates, heavy caches & local third-party source conversions
+paper/Auxiliares/watercolors_reconstructions.npz
+paper/Auxiliares/.cite_cache.db
+paper/Auxiliares/page_preview-*.png
+paper/Auxiliares/*.aux
+paper/Auxiliares/*.bbl
+paper/Auxiliares/*.blg
+paper/Auxiliares/*.out
+paper/fuentes/md_sources/
+paper/fuentes/.md_cache/
+paper/fuentes/Tesis.rdf
+paper/auditoria/paper_dslanet_audited.pdf
+paper/auditoria/paper_dslanet_audited.tex
+paper/auditoria/paper_dslanet_citation_audit.json
+

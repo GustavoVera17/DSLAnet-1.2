@@ -1,0 +1,418 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{placeins}
+\usepackage{microtype}
+\usepackage{xurl}
+\usepackage[bookmarks=true,bookmarksnumbered=true,hidelinks]{hyperref}
+
+\graphicspath{{figuras/}}
+\setlength{\dbltextfloatsep}{10pt plus 4pt minus 2pt}
+\setlength{\dblfloatsep}{8pt plus 4pt minus 2pt}
+\setlength{\textfloatsep}{10pt plus 4pt minus 2pt}
+
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+
+\begin{document}
+
+\title{DSLAnet 1.2: Multi-Stage Physics-Feedback Dual-Camera Compressive Spectral Reconstruction Under a Sub-Megabyte Footprint}
+
+\author{\IEEEauthorblockN{Gustavo Veracoechea and Fernando Arias}
+\IEEEauthorblockA{Research Group in Advanced Telecommunications and Signal Processing Technologies (GITTS)\\
+Universidad Tecnol\'ogica de Panam\'a (UTP), Panama City, Panama\\
+\{gustavo.veracoechea, fernando.arias\}@utp.ac.pa}}
+
+\maketitle
+
+\begin{abstract}
+Single-disperser coded aperture snapshot spectral imaging (SD-CASSI) multiplexes a three-dimensional spectral reflectance cube onto a two-dimensional focal plane array, creating a severely underdetermined inverse problem across spatial coordinates and wavelength channels. Although coupling a CASSI imager with an auxiliary color (RGB) camera through a beamsplitter mitigates spatial uncertainty, prior self-supervised dual-camera networks either rely on massive over-parameterized backbones with slow per-scene optimization or suffer from objective-scale imbalance, boundary spectral decay, and single-stage nullspace ambiguity. We present \textbf{DSLAnet 1.2}, a compact (0.29--1.34~MiB FP32) self-supervised compressive signal-processing architecture that recovers 31 spectral bands (400--700~nm) directly from paired CASSI and RGB measurements without any ground-truth hyperspectral cubes during training or deployment. Five signal-processing innovations drive the redesign: (i) mask-aware horizontal prism demixing matching the 31-pixel dispersive shear support, (ii) batch-normalization-free asymmetric conditional blocks combining prism-dilated spatial filtering with an exact Toeplitz spectral FIR filterbank (\texttt{SpecCABFast}, 18 parameters per block, $12.24\times$ faster than explicit 3D convolution on CPU), (iii) multi-stage Generalized Alternating Projection (GAP) physics-residual feedback across latent blocks, (iv) empirical variance-balanced zero-ground-truth consistency loss with straight-through physical reflectance bounding, and (v) optional closed-loop Test-Time Fine-Tuning (TTFT). Under a leak-free CAVE benchmark eliminating a forensically detected validation-test overlap, our 12-block DSLAnet 1.2 core (205,667 parameters, 0.785~MiB, 13.95~GMACs) improves sealed 12-scene instant reconstruction by $+3.02$~dB over DSLAnet-1.1 (32.31 vs.\ 29.29~dB PSNR at 85.1--96.7~FPS, reaching 34.86~dB at $512\times512$), while a 20-model ablation sweep confirms monotonic depth scaling up to 33.33~dB instant ($256\times256$) and 35.65~dB ($512\times512$). Compared against audited single-camera LWHRN, DSLAnet 1.2 improves fidelity by up to $+8.61$~dB with $54.3\times$ fewer parameters; on the common 10-scene unseen CAVE roster shared with dual-camera SIR-CNN, instant DSLAnet 1.2 surpasses CASSI-only feed-forward SIR-CNN by $+3.93$~dB, while 200 zero-GT TTFT steps (10.26~s/scene) reach 37.07~dB (37.32~dB on \texttt{test\_12})—surpassing 300-step SIR-CNN fine-tuning in $4\times$ less time. Under severe 10~dB SNR noise, DSLAnet 1.2 gains up to $+9.38$~dB over DSLAnet-1.1 and reveals a stage-depth semi-convergence crossover alongside tolerance to $\pm 5\%$ CRF gain perturbations ($<0.2$~dB loss).
+\end{abstract}
+
+\begin{IEEEkeywords}
+Compressive spectral imaging, SD-CASSI, dual-camera fusion, physics-informed signal processing, self-supervised inverse problems, lightweight spectral reconstruction.
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Hyperspectral imaging (HSI) records dense spatial-spectral reflectance distributions across dozens or hundreds of contiguous wavelengths, enabling non-invasive material identification and physical quantification across numerous scientific domains. In biomedical optics, real-time clinical diagnostics demand rapid tissue characterization \cite{bjorgan2015towards}, intraoperative snapshot mosaic systems require ill-posed demosaicking alongside spectral correction and high-resolution color synthesis \cite{li2022deep}, and physics-aware super-resolution reveals latent disease-associated metabolic signatures without extra training data \cite{xiang2025hyperspectral}. In agri-food process control, hyperspectral spectroscopy supports non-destructive contaminant screening and quality monitoring along production lines \cite{gowen2007hyperspectral}, while alpine pasture management relies on narrow spectral absorption features to estimate forage fiber content \cite{liu2022estimating}. Marine ecology and Earth observation similarly exploit fine spatial-spectral discrimination to quantify epifauna coverage on seagrass blades \cite{teng2013investigation}, monitor multi-scale watershed impermeability for urban hydrology \cite{shao2019remote}, and perform spatial-spectral land-cover classification via coupled Markov random fields and convolutional priors \cite{cao2018hyperspectral}. Even planetary spectroscopy exemplifies this sensitivity, as orbital instruments resolved narrow hydrated-salt absorption bands to detect transient brine activity on Mars \cite{ojha2015spectral}.
+
+Acquiring full three-dimensional (3D) data cubes via spatial or spectral scanning inherently limits temporal resolution and introduces motion artifacts in dynamic scenes \cite{arce2014compressive}. Grounded in compressed sensing (CS) theory \cite{donoho2006compressed,candes2006robust}—which establishes that sparse or compressible signals can be recovered from far fewer nonadaptive linear projections than classical Nyquist bandwidth limits—single-disperser coded aperture snapshot spectral imaging (SD-CASSI) encodes an entire scene into a single 2D detector snapshot \cite{wagadarikar2008single}. Real-world hyperspectral cubes exhibit strong inter-band radiometric correlation and low-dimensional subspace compressibility \cite{chakrabarti2011statistics}. However, single-camera snapshot SD-CASSI compresses all wavelengths through a stationary coded mask and dispersive prism, leaving multiframe extensions \cite{kittle2010multiframe} or auxiliary optical paths necessary to suppress severe inverse-problem ill-posedness.
+
+To alleviate underdetermination in single-camera snapshot acquisition, Wang et al.\ \cite{wang2015dual} introduced a dual-camera CASSI design using a beamsplitter to capture a synchronized uncoded panchromatic/RGB view alongside the dispersed CASSI projection. Subsequent dual-camera methods accelerated recovery via non-iterative spectral low-rank subspace fusion \cite{he2021fast} and physics-informed convolutional networks trained without ground-truth cubes \cite{xie2022dual}. Conversely, recent single-camera lightweight networks such as the Lightweight Hyperspectral Reconstruction Network (LWHRN) \cite{yamawaki2023lightweight} rely solely on compressed measurements plus supervised ground-truth regression. Similarly, untrained plug-and-play self-supervised solvers for spectral snapshot compressive imaging \cite{meng2021self} eliminate ground-truth training pairs at the expense of computationally intensive iterative optimization.
+
+Across both lightweight supervised networks and heavy physics-informed frameworks, an unresolved computational-versus-fidelity gap remains for embedded optical sensing platforms. Specifically, bridging high spectral fidelity with sub-megabyte parameter budgets and real-time inference speed—while rigorously quantifying the hardware advantage of adding an auxiliary RGB sensor relative to single-camera reconstruction—requires addressing physical scale imbalances and nullspace blindness directly in signal space rather than enlarging network width.
+
+This work introduces \textbf{DSLAnet 1.2}, a redesigned self-supervised dual-camera SD-CASSI architecture tailored from compressive sensing and signal-processing principles. Our primary contributions are:
+\begin{itemize}
+    \item \textbf{Mask-Aware Horizontal Prism Demixing and Residual Attention:} A stem concatenating the dispersion transpose projection with the binary coded mask followed by a $1\times31$ horizontal depthwise filter matched to exact prism shear support, paired with batch-normalization-free (BN-free) asymmetric dual-branch blocks integrating cyclic prism dilation and an exact Toeplitz spectral FIR filterbank (\texttt{SpecCABFast}) requiring only 18 parameters per block ($12.24\times$ faster than explicit 3D convolution on CPU).
+    \item \textbf{Multi-Stage GAP Physics-Residual Feedback:} Partitioning the network into intermediate reconstruction stages where Generalized Alternating Projection (GAP) CASSI residuals and RGB colorimetric errors are projected back into the latent feature streams.
+    \item \textbf{Variance-Balanced Zero-Ground-Truth Objective:} Eliminating raw $65\times$ CASSI-to-RGB MSE skew and spectral over-smoothing via $\bar{\phi}_{\mathrm{int}}$-balanced forward consistency, quadratic second-order curvature regularization, straight-through physical $[0,1]$ reflectance bounding, and optional closed-loop Test-Time Fine-Tuning (TTFT).
+    \item \textbf{Forensic Leak-Free Protocol and 20-Model Ablation Sweep:} Identifying and removing a duplicate validation-test scene overlap on CAVE, then benchmarking all 20 architectural variants (4--20 blocks, $<1.34$~MiB FP32) and causal pipeline stages on sealed test splits.
+    \item \textbf{Cross-Camera, Noise, and Calibration Mismatch Characterization:} In DSLAnet 1.2, we quantify the Pareto gain of adding an RGB camera relative to audited replications of single-camera LWHRN and dual-camera SIR-CNN across canonical splits and the common 10-scene unseen roster, while uncovering a stage-depth semi-convergence crossover under 10--40~dB AWGN and quantifying sensitivity to CRF gain perturbations and 1-pixel spatial shifts.
+\end{itemize}
+
+\section{Compressive Sensing Framework and Related Work}
+
+\subsection{Dual-Camera SD-CASSI Signal Acquisition Model}
+\label{subsec:fwd_model}
+Let $\mathcal{X} \in [0,1]^{C \times H \times W}$ denote a target 3D hyperspectral reflectance cube containing $C=31$ spectral channels spanning $\lambda \in [400, 700]\text{ nm}$ in $10\text{ nm}$ increments, where $H \times W$ defines spatial dimensions. A dual-camera beamsplitter architecture directs scene radiance simultaneously to an SD-CASSI branch and an uncoded color camera branch \cite{wang2015dual,xie2022dual}. In the SD-CASSI optical path \cite{wagadarikar2008single,arce2014compressive}, a binary coded aperture mask spatially modulates the 3D scene before a dispersive prism shears and integrates wavelengths onto a 2D detector array. In our DSLAnet 1.2 discrete simulation of (\ref{eq:cassi_fwd}), stationary Bernoulli mask $M \in \{0,1\}^{H \times W}$ ($p=0.5$) and integer horizontal prism shear $d_k = k$ ($k \in \{0,\dots,C-1\}$) yield:
+\begin{equation}
+\begin{aligned}
+Y_{\mathrm{CASSI}}(y, x) &= [\Phi(\mathcal{X})](y, x) + \eta_{\mathrm{C}}(y, x) \\
+&= \!\!\sum_{\substack{k=0 \\ 0 \le x-k < W}}^{C-1}\!\! M(y, x - k)\,\mathcal{X}(k, y, x - k) \\
+&\quad + \eta_{\mathrm{C}}(y, x),
+\end{aligned}
+\label{eq:cassi_fwd}
+\end{equation}
+with $\mathcal{X}(k,y,x-k)=0$ outside the valid support $0 \le x-k < W$, yielding $Y_{\mathrm{CASSI}} \in \mathbb{R}^{H \times (W+C-1)}$ under additive measurement noise $\eta_{\mathrm{C}}$. Operator notation writes $\Phi(\mathcal{X}) = S(M \odot \mathcal{X})$, where $S$ shifts band $k$ horizontally by $k$ pixels; its exact linear adjoint (transpose) is $\Phi^{\top}(u) = M \odot S^{\top}(u)$, where $[S^{\top}(u)](k,y,x) = u(y, x+k)$ realigns dispersed detector strips back onto $\mathbb{R}^{C \times H \times W}$. Simultaneously, the RGB camera integrates uncoded spatial radiance weighted by a calibrated CAVE silicon Camera Response Function (CRF) matrix $\mathbf{R} \in \mathbb{R}_{\ge 0}^{3 \times C}$ \cite{yasuma2010generalized}:
+\begin{equation}
+\begin{aligned}
+Y_{\mathrm{RGB}}(c, y, x) &= [\mathbf{R}\mathcal{X}](c, y, x) + \eta_{\mathrm{R}}(c, y, x) \\
+&= \sum_{k=0}^{C-1} R_{c,k}\,\mathcal{X}(k, y, x) + \eta_{\mathrm{R}}(c, y, x),
+\end{aligned}
+\label{eq:rgb_fwd}
+\end{equation}
+for color channels $c \in \{1,2,3\}$ under additive RGB noise $\eta_{\mathrm{R}}$.
+
+From a compressive signal-processing standpoint, solving (\ref{eq:cassi_fwd})--(\ref{eq:rgb_fwd}) constrains $\mathcal{X}$ to the intersection of two measurement hyperplanes. We adopt the calibrated 31-band CAVE silicon CRF curves spanning 400--700~nm \cite{yasuma2010generalized}. In DSLAnet 1.2, $\mathbf{R}$ is globally normalized by dividing all three channels by the maximum channel row sum ($\max_c \sum_k R_{c,k} = 7.5648$), yielding channel sums $[1.0000, 0.7716, 0.7896]$ that preserve relative red-green-blue optical gain. However, in DSLAnet 1.2, we observe that the joint nullspace $\ker(\Phi) \cap \ker(\mathbf{R})$ becomes severely ill-conditioned near the spectral boundaries: blue-channel sensitivity drops by nearly an order of magnitude at the violet edge ($R_B(410\text{ nm}) = 0.1558$ and $R_B(400\text{ nm}) = 0.0336$ relative to $R_B(440\text{ nm}) = 1.4883$ before max-row-sum scaling), while red-channel response decays toward the infrared boundary ($R_R(690\text{ nm}) = 0.0253$ and $R_R(700\text{ nm}) = 0.0135$ versus $R_R(600\text{ nm}) = 0.8876$). Consequently, accurate reconstruction at 400--410~nm and 680--700~nm depends critically on how effectively a decoder exploits horizontal prism shifts encoded by $\Phi$ rather than relying purely on trichromatic interpolation.
+
+\subsection{Related Work in Spectral Recovery}
+
+\subsubsection{Iterative Optimization and Model-Guided Fusion}
+Classical CS solvers invert (\ref{eq:cassi_fwd}) via convex sparsity or total-variation priors without training pairs: Two-Step Iterative Shrinkage/Thresholding (TwIST) applies second-order momentum for ill-conditioned linear restoration \cite{bioucas2007twist}, while Generalized Alternating Projection with Total Variation (GAP-TV) alternates linear measurement projections with spatial TV denoising \cite{yuan2016gaptv}. Although physically consistent, iterative optimization incurs high latency. To exploit auxiliary color constraints, He et al.\ \cite{he2021fast} decoupled spectral basis estimation from spatial coefficient estimation via non-iterative subspace fusion. In parallel, Dong et al.\ \cite{dong2021model} embedded the physical observation matrix inside a model-guided deep denoising network (MoG-DCN) for hyperspectral super-resolution, while Liu et al.\ \cite{liu2025selective} proposed a selective re-learning mechanism (SRLF-Net) that refines spatially or spectrally distorted fusion points.
+
+\subsubsection{Self-Supervised Physics-Informed Reconstruction}
+To remove reliance on scarce paired hyperspectral ground truth, Meng et al.\ \cite{meng2021self} integrated untrained deep image priors into a plug-and-play ADMM/GAP framework, demonstrating competitive recovery solely from forward measurement consistency. Extending physics-informed learning to dual-camera optics, Fu et al.\ \cite{fu2021coded} combined external dataset priors with per-image internal learning under spatial-spectral measurement constraints. Most closely related to our dual-camera formulation, Xie et al.\ \cite{xie2022dual} proposed SIR-CNN trained solely via self-supervised optical imaging consistency without ground-truth cubes, adopting an HRNet high-resolution multi-scale backbone \cite{wang2020deep}. Crucially, our audited SIR-CNN replication \cite{veracoechea2026recreating_xie} measures 30.99M parameters (118.21~MiB in FP32, where $1\text{ MiB} = 2^{20}\text{ bytes}$) and confirms that single-pass CASSI-only feed-forward inference degrades to 27.52~dB ($256\times256$) when runtime RGB conditioning is absent.
+
+\subsubsection{Lightweight Architectures, Deep Baselines, and Conditioning}
+Surveys of deep hyperspectral restoration highlight the tension between representational capacity, 3D spectral-spatial filtering cost, and embedded memory budgets \cite{wang2023hyperspectral,chen2023review}. Early supervised deep models—including HSCNN \cite{xiong2017hscnn} from undersampled projections, HyperReconNet \cite{wang2019hyperreconnet} for joint mask-network optimization, DeepSSPrior \cite{wang2019deepssprior} for unrolled spatial-spectral priors, residual/dense HSCNN+ \cite{shi2018hscnnplus} from RGB inputs, and attention-based $\lambda$-Net \cite{miao2019lambdanet} from snapshots—achieved strong fidelity at large parameter or compute cost. To compress parameter footprints, GhostNet generated extra feature maps via cheap linear transforms \cite{han2020ghostnet}, while MixConv mixed multi-scale depthwise kernels within a single spatial layer \cite{tan2019mixconv}. Exploiting these primitives, Mei et al.\ \cite{mei2023lightweight} designed MRFN as a lightweight multiresolution feature fusion network, while Yamawaki and Han \cite{yamawaki2023lightweight} constructed LWHRN using Deep Feature Hallucination Modules with MixConv blocks. Architectural primitives such as residual identity mapping \cite{he2016deep}, Squeeze-and-Excitation (SE) dynamic channel recalibration \cite{hu2017squeeze}, and Feature-wise Linear Modulation (FiLM) affine conditioning \cite{perez2018film} allow compact cross-branch interaction, while Chen et al.\ \cite{chen2022hinet} showed in HINet that Batch Normalization can distort low-level restoration statistics. Motivated by these insights, DSLAnet 1.2 eliminates batch normalization and embeds physical residual feedback across stages under a $<1.34$~MiB trunk. For external verification, we benchmark against audited PyTorch replications of single-camera LWHRN \cite{veracoechea2026recreating_yamawaki} and dual-camera SIR-CNN \cite{veracoechea2026recreating_xie}.
+
+\section{Proposed Methodology: DSLAnet 1.2}
+
+\begin{figure*}[t!]
+\centering
+\includegraphics[width=\textwidth]{fig_architecture.png}
+\caption{Signal-processing pipeline of \textbf{DSLAnet 1.2}: (1) Dual-camera beamsplitter acquisition captures dispersed $Y_{\mathrm{CASSI}}$ and uncoded $Y_{\mathrm{RGB}}$; (2) Mask-aware stem performs scaled dispersion transpose $S^{\top}(Y_{\mathrm{CASSI}})/\bar{\phi}_{\mathrm{int}}$ concatenated with mask $M$ and a $1\times31$ horizontal prism demixer; (3) Multi-stage asymmetric trunk executes BN-free ABAC v2 blocks with prism-dilated convolutions, FiLM conditioning, SE, and gated optional \texttt{SpatCAB}/\texttt{SpecCABFast} (18~parameters), interrupted every 4 blocks by GAP CASSI and RGB physics error feedback; (4) Straight-through $[0,1]$ clamping supports zero-GT pre-training and single-scene closed-loop TTFT.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Forensic Diagnosis of DSLAnet-1.1 Bottlenecks}
+Our systematic audit of the predecessor prototype (DSLAnet-1.1) uncovered four interacting signal-processing flaws limiting generalization and depth scaling:
+\begin{enumerate}
+    \item \emph{Loss-Scale Imbalance and Spectral Over-Smoothing:} Because a 31-band prism sum has interior intensity $\bar{\phi}_{\mathrm{int}} = 15.52$ times higher than single-band radiance ($\text{mean } Y_{\mathrm{CASSI}} \approx 4.76$ vs.\ $\text{mean } Y_{\mathrm{RGB}} \approx 0.29$), unweighted CASSI MSE dominated RGB MSE by roughly $65\times$ while an annealed color weight decayed from 20 down to 1. Simultaneously, a heavy first-order finite-difference smoothness penalty ($\lambda_{\mathrm{smooth}}=0.5$) accounted for 38--44\% of total loss at convergence, excessively flattening legitimate absorption peaks and distorting long-wavelength edges.
+    \item \emph{Non-Physical Range Drift and BatchNorm Shift:} Unbounded linear outputs permitted negative reflectances down to $-0.613$ and overshoots to $+1.630$ on unseen test patches, rotating spectral vectors and inflating SAM. Furthermore, retaining \texttt{BatchNorm2d} coupled feature statistics across training mini-batches, destabilizing single-scene inference and preventing clean batch-size-1 test-time adaptation \cite{chen2022hinet}.
+    \item \emph{Dispersive Receptive-Field and Nullspace Blindness:} A generic $3\times3$ head convolution without explicit knowledge of binary aperture $M$ could not separate spatially masked overlaps across the 31-pixel horizontal prism shear, while an open-loop single-stage trunk lacked physical residual feedback—causing severe degradation (drop below 30~dB) when scaling DSLAnet-1.1 to 20 blocks.
+    \item \emph{Static Crop Overfitting and Split Leakage:} Deterministic crop indices recycled identical patch coordinates over 400 epochs, and a byte-identical scene (\texttt{watercolors\_ms}) appeared in both validation and test directories, masking a nearly $3\times$ spectral-angle generalization gap ($4.66^\circ$ vs.\ $14.11^\circ$).
+\end{enumerate}
+
+\subsection{Five Compressive Signal-Processing Innovations}
+As illustrated in Fig.~\ref{fig:arch}, DSLAnet 1.2 resolves these bottlenecks under a unified dual-stream architecture maintaining asymmetric channel widths ($C_{\mathrm{HSI}}=31$ bands, $C_{\mathrm{RGB}}=16$ features) across $B \in \{4,8,12,16,20\}$ blocks.
+
+\smallskip\noindent\textbf{1) Mask-Aware Horizontal Prism Demixing Stem:}
+Let $\phi = \Phi(\mathbf{1}) = S(M)$ denote the per-pixel coded-aperture overlap map and $\bar{\phi}_{\mathrm{int}} = \mathbb{E}_{\Omega_{\mathrm{int}}}[\phi] = 15.52$ its scalar mean over interior unclipped columns $\Omega_{\mathrm{int}} = \{x \mid C-1 \le x < W\}$ (distinct from the full-frame edge-tapered mean $13.87$). Given detector snapshot $Y_{\mathrm{CASSI}}$, the stem applies the unmasked dispersion transpose $S^{\top}(Y_{\mathrm{CASSI}})/\bar{\phi}_{\mathrm{int}}$ and concatenates mask $M$ as a 32-channel input $[S^{\top}(Y_{\mathrm{CASSI}})/\bar{\phi}_{\mathrm{int}} \,\|\, M]$ to a reflect-padded $3\times3$ projection ($H_0$), followed by a residual horizontal demixing operator $\mathcal{D}_{\mathrm{H}}$ (a $1\times31$ depthwise convolution matched to the $C=31$ prism dispersion span plus a $1\times1$ mixer with \texttt{GELU} activation $\sigma$) scaled by learnable channel vector $\alpha_{\mathrm{demix}}$ initialized at $0.1$:
+\begin{equation}
+F_{\mathrm{HSI}}^{(0)} = H_0 + \alpha_{\mathrm{demix}} \odot \mathcal{D}_{\mathrm{H}}\big(\sigma(H_0)\big).
+\label{eq:stem}
+\end{equation}
+Auxiliary spatial features are extracted in parallel from $Y_{\mathrm{RGB}}$ via a $3\times3$ reflect-padded stem to yield $F_{\mathrm{RGB}}^{(0)}$. Crucially, a negative ablation (\texttt{E2.1}) established that adding an initial estimate directly at the output head traps gradients inside $\ker(\Phi)$ (degrading SAM to $20.51^\circ$), whereas applying (\ref{eq:stem}) strictly as a \emph{feature-domain prior} preserves full adjustability across deeper stages.
+
+\smallskip\noindent\textbf{2) BN-Free Asymmetric ABAC v2 with Prism Dilation and Toeplitz \texttt{SpecCABFast}:}
+Removing \texttt{BatchNorm2d} entirely, each block $b \in \{0,\dots,B-1\}$ couples spatial guidance $F_{\mathrm{RGB}}^{(b)}$ and auxiliary error/color map $A_{\mathrm{RGB}}^{(s)}$ (holding $Y_{\mathrm{RGB}}$ in Stage~1 and closed-loop RGB residuals thereafter) with spectral states $F_{\mathrm{HSI}}^{(b)}$ under binary block-configuration indicators $\mathbb{I}_{\mathrm{spat}}, \mathbb{I}_{\mathrm{spec}} \in \{0,1\}$:
+\begin{equation}
+\begin{aligned}
+\tilde{F}_{\mathrm{RGB}} &= W_{r2} * \sigma\!\big(W_{r1} * [F_{\mathrm{RGB}}^{(b)} \,\|\, A_{\mathrm{RGB}}^{(s)}]\big), \\
+F_{\mathrm{RGB}}' &= \tilde{F}_{\mathrm{RGB}} + \mathbb{I}_{\mathrm{spat}}\,\alpha_{\mathrm{spat}} \odot \mathrm{SpatCAB}\big(\sigma(\tilde{F}_{\mathrm{RGB}})\big), \\
+H &= \mathrm{SE}\Big(W_{1\times1} * \sigma\big((1 + \tanh(W_\gamma * F_{\mathrm{RGB}}')) \\
+  &\quad \odot \mathrm{DW}_{3\times3}^{(1,d_b)}(F_{\mathrm{HSI}}^{(b)}) + W_\beta * F_{\mathrm{RGB}}'\big)\Big),
+\end{aligned}
+\label{eq:abac_v2_a}
+\end{equation}
+Here, $(\mathbb{I}_{\mathrm{spat}},\mathbb{I}_{\mathrm{spec}}) \in \{(0,0),(1,0),(0,1),(1,1)\}$ selects \texttt{baseline}, \texttt{spatcab}, \texttt{speccab}, and \texttt{fullcab}, respectively, while \texttt{SpatCAB} remains active in the shared terminal projection tail (\texttt{tail\_hsi}) across all variants. When enabled, block-level $\mathrm{SpatCAB}$ applies MixConv $3\times3$, $5\times5$, and $7\times7$ depthwise groups \cite{tan2019mixconv} \emph{prior} to FiLM generation \cite{perez2018film} so multi-scale textures directly shape $(\gamma,\beta)$. In DSLAnet 1.2, convolution weights $W_\gamma$ and $W_\beta$ are initialized at $0.1\times$ scale with zero bias for conservative early modulation. On the DSLAnet 1.2 spectral stream, depthwise convolutions employ cyclic horizontal prism dilations $d_b = [1, 2, 4, 8]_{b \bmod 4}$ via kernels of size $3\times3$ with dilation $(1, d_b)$, expanding horizontal support across the 31-pixel dispersion trajectory over four blocks with zero added parameters. Each spectral block then applies Squeeze-and-Excitation (SE) dynamic channel-wise feature recalibration \cite{hu2017squeeze}. Our spectral FIR residual filterbank (\texttt{SpecCABFast}) collapses 3D wavelength convolutions ($3\times1\times1$, $5\times1\times1$, $7\times1\times1$ filters linearly combined by $p \in \mathbb{R}^3$) into a $31\times31$ banded Toeplitz matrix executed as a single $1\times1$ 2D convolution using just $3+5+7+3 = \mathbf{18\text{ parameters per block}}$. In a reproducible DSLAnet 1.2 CPU microbenchmark (\texttt{Intel Core Ultra 5 125H}, \texttt{PyTorch 2.9.1+cpu}, 8 threads, $1\times31\times256\times256$ FP32, 15 warmup + 60 timed iterations), \texttt{SpecCABFast} matches reference \texttt{Conv3d} within $\max|\Delta| = 2.38\times10^{-7}$ while cutting layer runtime from $51.40\pm2.87\text{ ms}$ to $4.20\pm0.98\text{ ms}$ ($\mathbf{12.24\times}$ \textbf{CPU speedup}). Both streams preserve unimpeded gradient flow via residual identity skips \cite{he2016deep}. In DSLAnet 1.2, learnable \texttt{LayerScale} parameters ($\alpha_{\mathrm{spat}}, \alpha_{\mathrm{spec}}, \alpha_{\mathrm{HSI}}, \alpha_{\mathrm{RGB}}$) initialized at $0.2$ stabilize deep updates:
+\begin{equation}
+\begin{aligned}
+F_{\mathrm{HSI}}^{(b+1)} &= F_{\mathrm{HSI}}^{(b)} + \alpha_{\mathrm{HSI}} \odot \big(H \\
+  &\quad + \mathbb{I}_{\mathrm{spec}}\,\alpha_{\mathrm{spec}} \odot \mathrm{SpecCABFast}(H)\big), \\
+F_{\mathrm{RGB}}^{(b+1)} &= F_{\mathrm{RGB}}^{(b)} + \alpha_{\mathrm{RGB}} \odot F_{\mathrm{RGB}}'.
+\end{aligned}
+\label{eq:abac_v2_b}
+\end{equation}
+For provenance clarity, both \texttt{E2\_final\_800ep} (205,667 params, 5~patches/scene) and \texttt{speccab\_12blocks} (206,039 params, 8~patches/scene, 400~epochs) omit block-level \texttt{SpatCAB} (\texttt{use\_spatcab} disabled, $\mathbb{I}_{\mathrm{spat}}=0, \mathbb{I}_{\mathrm{spec}}=1$). While the 20-model sweep enables residual CAB gating (\ref{eq:abac_v2_a})--(\ref{eq:abac_v2_b}) with stage cuts every 4 blocks (\texttt{per\_4}), \texttt{E2\_final\_800ep} disables residual CAB gating (\texttt{use\_cab\_residual} false) with \texttt{legacy} cuts at blocks $\{3,7\}$, updating features sequentially via $F_{\mathrm{HSI}}^{(b+1)} = F_{\mathrm{HSI}}^{(b)} + \alpha_{\mathrm{HSI}} \odot \mathrm{SpecCABFast}(H)$.
+
+\smallskip\noindent\textbf{3) Multi-Stage GAP Physics-Residual Feedback:}
+Dividing a $B$-block trunk into stages every 4 blocks yields $S = B/4 \in \{1,\dots,5\}$ stages ($S-1$ internal cuts at blocks $b \in \{3, 7, 11, 15\}$). At each stage cut $s$, an intermediate cube $\hat{\mathcal{X}}^{(s)}$ is decoded through the shared terminal tail (\texttt{SpatCAB} projection with straight-through clipping). We evaluate two exact forward discrepancy signals in strict FP32:
+\begin{equation}
+\begin{aligned}
+r_{\mathrm{CASSI}}^{(s)} &= \Phi^{\top}\!\left(\frac{Y_{\mathrm{CASSI}} - \Phi(\hat{\mathcal{X}}^{(s)})}{\phi + \epsilon}\right), \\
+r_{\mathrm{RGB}}^{(s)} &= Y_{\mathrm{RGB}} - \mathbf{R}\,\hat{\mathcal{X}}^{(s)},
+\end{aligned}
+\label{eq:gap_fb}
+\end{equation}
+where $\epsilon = 10^{-6}$ regularizes zero-mask pixels in $\phi = \Phi(\mathbf{1})$. Both error maps are projected into the next stage's latent streams via learnable $1\times1$ layers, while $r_{\mathrm{RGB}}^{(s)}$ replaces $Y_{\mathrm{RGB}}$ as auxiliary input $A_{\mathrm{RGB}}^{(s+1)}$. Analytically, since $M \in \{0,1\}^{H\times W}$ satisfies $M^2=M$, the normal operator diagonalizes identically as $\Phi\Phi^{\top} = \mathrm{diag}(\phi)$. Defining $\mathbf{D}_{\phi} = \mathrm{diag}(\phi+\epsilon)$, (\ref{eq:gap_fb}) decomposes as $r_{\mathrm{CASSI}}^{(s)} = \mathbf{P}_{\Phi}(\mathcal{X} - \hat{\mathcal{X}}^{(s)}) + \Phi^{\top}\mathbf{D}_{\phi}^{-1}\eta_{\mathrm{C}}$, where $\mathbf{P}_{\Phi} = \Phi^{\top}\mathbf{D}_{\phi}^{-1}\Phi$ has eigenvalues $\phi/(\phi+\epsilon) \in [0,1)$ ($\|\mathbf{P}_{\Phi}\|_2 < 1$), guaranteeing strict range-space contraction across clean stages. Conversely, under AWGN $\eta_{\mathrm{C}} \sim \mathcal{N}(0,\sigma_{\mathrm{C}}^2\mathbf{I})$, each stage injects noise energy $\mathbb{E}[\|\Phi^{\top}\mathbf{D}_{\phi}^{-1}\eta_{\mathrm{C}}\|_2^2] = \sigma_{\mathrm{C}}^2 \sum_{y,x}\phi(y,x)/(\phi(y,x)+\epsilon)^2 \approx \sigma_{\mathrm{C}}^2 \sum_{\phi>0}\phi(y,x)^{-1}$, left unattenuated by $\epsilon$ and amplified at low-overlap edges ($\phi \ll \bar{\phi}_{\mathrm{int}}$)—explaining why multi-stage feedback sharpens clean accuracy yet exhibits semi-convergence under heavy noise (Section~\ref{subsec:noise}).
+
+\smallskip\noindent\textbf{4) Empirical Variance-Balanced Zero-GT Objective:}
+Outputs pass through a Straight-Through Estimator reflectance clamp $\hat{\mathcal{X}} = \mathrm{clip}_{[0,1]}^{\mathrm{STE}}(\tilde{\mathcal{X}})$, ensuring strictly valid $[0,1]$ inference bounds while propagating unclipped identity gradients inside $[0,1]$ backward passes. Strictly disabling FP16 autocast in forward operators, DSLAnet 1.2 optimizes:
+\begin{equation}
+\begin{aligned}
+\mathcal{L}_{\mathrm{self}}(\hat{\mathcal{X}}) &= \frac{1}{\bar{\phi}_{\mathrm{int}}}\,\mathcal{L}_{\mathrm{MSE}}\!\big(\Phi(\hat{\mathcal{X}}), Y_{\mathrm{CASSI}}\big) \\
+&\quad + \lambda_{\mathrm{RGB}}\,\mathcal{L}_{\mathrm{MSE}}\!\big(\mathbf{R}\hat{\mathcal{X}}, Y_{\mathrm{RGB}}\big) + \lambda_{\mathrm{curv}}\,\mathcal{L}_{\mathrm{curv}}(\hat{\mathcal{X}}),
+\end{aligned}
+\label{eq:loss}
+\end{equation}
+where discrete second-order spectral curvature $\mathcal{L}_{\mathrm{curv}}(\hat{\mathcal{X}}) = \sum_{k=1}^{C-2}\|\hat{\mathcal{X}}_{k+1} - 2\hat{\mathcal{X}}_k + \hat{\mathcal{X}}_{k-1}\|_2^2 / \big((C-2)HW\big)$ with $\lambda_{\mathrm{curv}}=0.25$ and $\lambda_{\mathrm{smooth}}=0.0$ suppresses single-band aliasing without flattening linear spectral slopes. Mathematically, full signal-amplitude normalization divides CASSI MSE by $\bar{\phi}_{\mathrm{int}}^2 \approx 240.92$ via $\|\Phi(\hat{\mathcal{X}}) - Y_{\mathrm{CASSI}}\|_2^2/\bar{\phi}_{\mathrm{int}}^2$; empirical balancing by $1/\bar{\phi}_{\mathrm{int}}$ instead retains a controlled $\sim$4--5$\times$ CASSI-to-unweighted-RGB residual ratio (paired with $\lambda_{\mathrm{RGB}}=2.0$ and zero schedule decay) so dispersive prism constraints are not drowned out by smooth trichromatic errors. Multi-stage supervision averages intermediate losses via $\mathcal{L}_{\mathrm{total}} = \mathcal{L}_{\mathrm{self}}(\hat{\mathcal{X}}) + \mathbb{I}_{S>1}\,\frac{0.25}{S-1}\sum_{s=1}^{S-1}\mathcal{L}_{\mathrm{self}}(\hat{\mathcal{X}}^{(s)})$, vanishing for single-stage $B=4$ ($S=1$) models.
+
+\smallskip\noindent\textbf{5) Closed-Loop Zero-GT Test-Time Fine-Tuning (TTFT):}
+Because DSLAnet 1.2 requires zero ground truth and contains zero batch-dependent normalization layers, a pre-trained 0.785~MiB checkpoint serves as a strong prior that adapts to any single test observation $(Y_{\mathrm{CASSI}}, Y_{\mathrm{RGB}})$ at deployment. Executing $T \in \{50, 100, 200\}$ Adam updates with cosine learning rate $\mathrm{lr}=10^{-4}\to 10^{-5}$, $\lambda_{\mathrm{RGB}}=2.0$, and $\lambda_{\mathrm{curv}}=0.0$ closes remaining forward residuals without accessing ground-truth spectra.
+
+\section{Experimental Evaluation and Ablation Studies}
+
+\subsection{Leak-Free Protocol, Training Recipe, Metrics, and Reproducibility}
+All experiments evaluate on the CAVE 31-band multispectral image database (400--700~nm) captured with calibrated camera response functions \cite{yasuma2010generalized}. In our DSLAnet 1.2 simulator, each $512\times512$ cube is projected with the calibrated silicon CRF alongside a fixed $p=0.5$ Bernoulli coded mask ($\mathrm{seed}=42$). Forensic SHA-256 checks exposed that legacy \texttt{forval/\allowbreak watercolors\_ms} was byte-identical to \texttt{fortest/\allowbreak watercolors\_ms}. We therefore enforce a clean split (with the standard \texttt{\_ms} filename suffix omitted when listing scene names): \texttt{train\_16} (16 scenes with dynamic random $256\times256$ crops, random flips, and $90^\circ$ rotations), \texttt{val\_4} (\emph{feathers}, \emph{flowers}, \emph{oil painting}, \emph{superballs}; 16 non-overlapping $256\times256$ quadrants), sealed \texttt{test\_12} (\emph{balloons}, \emph{beads}, \emph{cd}, \emph{chart and stuffed toy}, \emph{clay}, \emph{cloth}, \emph{Egyptian statue}, \emph{face}, \emph{fake and real beers}, \emph{fake and real food}, \emph{fake and real lemon slices}, and \emph{watercolors}), and strictly unseen \texttt{test\_11} (excluding \emph{watercolors} so legacy DSLAnet-1.1 comparisons remain uncontaminated). Every model is evaluated both on deterministic per-scene seeded $256\times256$ crops (\texttt{v1\_patch}, via \texttt{RandomState(img\_idx)} giving e.g.\ top-left $(153,191)$ for \texttt{watercolors\_ms}) and on full uncropped $512\times512$ frames (mean across four non-overlapping $256\times256$ quadrants). All DSLAnet 1.2 networks train with \texttt{AdamW} ($\text{weight decay}=10^{-4}$, $\mathrm{batch\_size}=8$, gradient norm clip $1.0$, $\mathrm{seed}=42$) under cosine annealing ($\mathrm{lr}=10^{-3}\to 10^{-5}$) after a linear warmup from $0.1\times\mathrm{lr}$ (5 epochs for 800-epoch runs; 10 epochs for the 400-epoch 20-model sweep). Core training/evaluation code and GPU benchmark logs are archived on GitHub, while manuscript sources, figure scripts, and standalone CPU probes reside in the companion \texttt{paper/} directory.\footnote{\url{https://github.com/GustavoVera17/DSLAnet-1.2} (commit \texttt{c227e2e}).}
+
+Reconstruction quality is evaluated via Global 3D PSNR, structural similarity (SSIM) \cite{wang2004image}, and Spectral Angle Mapper (SAM) \cite{kruse1993spectral}. Specifically, our DSLAnet 1.2 evaluator computes Global 3D PSNR, $[0,1]$-clamped mean multi-channel SSIM ($\mathrm{data\_range}=1.0$), and whole-frame SAM over $N = HW$ pixels per cube $\hat{\mathcal{X}}, \mathcal{X} \in \mathbb{R}^{C \times H \times W}$:
+\begin{equation}
+\begin{aligned}
+\mathrm{PSNR} &= 10\log_{10}\!\left(\frac{C H W}{\|\hat{\mathcal{X}} - \mathcal{X}\|_F^2}\right), \\
+\mathrm{SAM} &= \frac{180}{\pi N}\sum_{p=1}^{N}\arccos\!\left(\mathrm{clip}\!\left(\frac{\langle \hat{\mathbf{x}}_p, \mathbf{x}_p\rangle}{\|\hat{\mathbf{x}}_p\|_2 \|\mathbf{x}_p\|_2 + 10^{-8}}\right)\right).
+\end{aligned}
+\label{eq:metrics}
+\end{equation}
+Our DSLAnet 1.2 profiler measures wait-free forward latency in FP32 ($B=1$, $256\times256$, 10 warmup + 50 timed iterations) on an NVIDIA RTX 4070 GPU alongside parameter counts, binary FP32 weight size (MiB), and exact Multiply-Accumulate counts (GMACs, $1\text{ GMAC} \approx 2\text{ GFLOPs}$) accounting for Toeplitz \texttt{SpecCABFast} layers. For external benchmarking, we contrast literature-reported values with our audited PyTorch replications of single-camera LWHRN \cite{yamawaki2023lightweight,veracoechea2026recreating_yamawaki} and dual-camera SIR-CNN \cite{xie2022dual,veracoechea2026recreating_xie} on identical hardware.
+
+\subsection{Causal Ablation, Per-Wavelength Error, and Per-Scene Variance}
+
+\begin{table*}[t!]
+\centering
+\caption{Causal Step-by-Step Ablation Progression on Sealed CAVE \texttt{fortest} (Zero Ground Truth in Training or TTFT)}
+\label{tab:causal_ablation}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llccccccccccc@{}}
+\toprule
+Experiment / Regime & Split / Eval & Train & Params & Size (MiB) & Speed / Time & PSNR (dB) $\uparrow$ & SSIM $\uparrow$ & SAM ($^\circ$ / rad) $\downarrow$ & 400~nm & 550~nm & 700~nm \\
+\midrule
+\texttt{E1.0\_v1\_baseline} (DSLAnet-1.1)$^\ast$ & \texttt{test\_12 / v1\_patch} & \texttt{train\_20} & 197,304 & 0.753 & 19.44~ms$^\dagger$ (51.4~FPS) & 29.29 & 0.8622 & 14.11$^\circ$ (0.246) & 28.19 & 33.03 & 25.02 \\
+\texttt{E1.1\_data\_stability} (Dyn. Aug + FP32)$^\ast$ & \texttt{test\_12 / v1\_patch} & \texttt{train\_16} & 197,304 & 0.753 & 8.51~ms (117.4~FPS) & 29.44 & 0.8883 & 12.65$^\circ$ (0.221) & 28.48 & 35.71 & 23.48 \\
+\texttt{E1.3\_ste\_clamp} (Raw STE Clamp Only) & \texttt{test\_12 / v1\_patch} & \texttt{train\_16} & 197,304 & 0.753 & 8.14~ms (122.8~FPS) & 28.41 & 0.8324 & 15.05$^\circ$ (0.263) & 26.65 & 32.49 & 23.66 \\
+\texttt{E1.4\_loss\_balanced\_curv} (Phase 1 Fix) & \texttt{test\_12 / v1\_patch} & \texttt{train\_16} & 197,304 & 0.753 & 8.29~ms (120.7~FPS) & 29.68 & 0.8917 & 12.39$^\circ$ (0.216) & 27.80 & 34.81 & 23.86 \\
+\texttt{E2.2\_prism\_nobn} (Single-Stage v2) & \texttt{test\_12 / v1\_patch} & \texttt{train\_16} & 200,193 & 0.764 & 9.14~ms (109.5~FPS) & 29.46 & 0.9154 & 12.15$^\circ$ (0.212) & 28.65 & 34.84 & 23.68 \\
+\texttt{E2.3\_multistage\_phys} (400~ep, 3-Stage) & \texttt{test\_12 / v1\_patch} & \texttt{train\_16} & 205,667 & 0.785 & 10.02~ms (99.8~FPS) & 31.45 & 0.9159 & 11.24$^\circ$ (0.196) & 29.05 & 37.69 & 26.61 \\
+\midrule
+\textbf{\texttt{E2\_final\_800ep} (DSLAnet 1.2 Core)} & \texttt{test\_12 / v1\_patch} & \texttt{train\_16} & 205,667 & 0.785 & 11.75~ms$^\ddagger$ (85.1~FPS) & \textbf{32.31} & \textbf{0.9236} & \textbf{10.30$^\circ$} (0.180) & 29.71 & 39.21 & 27.26 \\
+\textbf{\texttt{E2\_final\_800ep} (Strictly Unseen)} & \texttt{test\_11 / v1\_patch} & \texttt{train\_16} & 205,667 & 0.785 & 10.34~ms (96.7~FPS) & \textbf{32.20} & \textbf{0.9195} & \textbf{10.99$^\circ$} (0.192) & 29.33 & 39.76 & 27.03 \\
+\textbf{\texttt{E2\_final\_800ep} (Full Scene)} & \texttt{test\_12 / quadrants} & \texttt{train\_16} & 205,667 & 0.785 & 10.41~ms (96.1~FPS) & \textbf{34.86} & \textbf{0.9383} & \textbf{12.84$^\circ$} (0.224) & 31.05 & 41.63 & 29.81 \\
+\textbf{\texttt{E2\_final\_800ep} (Full Unseen)} & \texttt{test\_11 / quadrants} & \texttt{train\_16} & 205,667 & 0.785 & 9.99~ms (100.1~FPS) & \textbf{34.87} & \textbf{0.9358} & \textbf{13.50$^\circ$} (0.236) & 30.85 & 42.12 & 29.59 \\
+\midrule
+\texttt{DSLAnet 1.2 + TTFT} (50 steps) & \texttt{test\_12 / v1\_patch} & \texttt{train\_16} & 205,667 & 0.785 & 2.56~s/scene & 36.43 & 0.9510 & 7.24$^\circ$ (0.126) & 34.72 & 41.77 & 32.45 \\
+\texttt{DSLAnet 1.2 + TTFT} (100 steps) & \texttt{test\_12 / v1\_patch} & \texttt{train\_16} & 205,667 & 0.785 & 5.13~s/scene & 37.03 & 0.9550 & 6.64$^\circ$ (0.116) & 35.24 & 42.27 & 32.97 \\
+\textbf{\texttt{DSLAnet 1.2 + TTFT} (200 steps)} & \texttt{test\_12 / v1\_patch} & \texttt{train\_16} & 205,667 & 0.785 & 10.26~s/scene & \textbf{37.32} & \textbf{0.9569} & \textbf{6.38$^\circ$} (0.111) & \textbf{35.57} & \textbf{42.43} & \textbf{33.19} \\
+\textbf{\texttt{DSLAnet 1.2 + TTFT} (200, Unseen)} & \texttt{test\_11 / v1\_patch} & \texttt{train\_16} & 205,667 & 0.785 & 10.27~s/scene & \textbf{37.41} & \textbf{0.9551} & \textbf{6.78$^\circ$} (0.118) & \textbf{35.68} & \textbf{42.64} & \textbf{33.33} \\
+\bottomrule
+\end{tabular}%
+}\\[3pt]
+\parbox{\textwidth}{\scriptsize $^\ast$Unclamped output ranges: \texttt{E1.0} $[-0.613, 1.630]$, \texttt{E1.1} $[-0.241, 1.544]$; all STE runs (\texttt{E1.3+}) enforce exact $[0.00, 1.00]$ physical reflectance bounds. $^\dagger$\texttt{E1.0} executed with unconditional gradient checkpointing in \texttt{DSLAnet\_Universal}. $^\ddagger$All instant latencies profile one $256^2$ pass (a 4-quadrant $512^2$ frame runs four passes, $\approx 41.6$~ms); 11.75~ms reflects single-run GPU variance vs.\ 10.34~ms on identical $256^2$ tensors.}
+\end{table*}
+
+\begin{figure*}[t!]
+\centering
+\includegraphics[width=\textwidth]{fig_ablation_wavelength.png}
+\caption{Causal ablation progression and per-wavelength spectral fidelity on sealed \texttt{test\_12} (\texttt{v1\_patch}, $256\times256$): (a) monotonic PSNR and SAM improvement from DSLAnet-1.1 (\texttt{E1.0}) through balanced physics feedback (\texttt{E2}) to 200-step zero-GT TTFT; (b) per-band PSNR from 400 to 700~nm illustrating weak-CRF boundary recovery at 400--410~nm and 680--700~nm.}
+\label{fig:ablation}
+\end{figure*}
+
+Table~\ref{tab:causal_ablation} and Fig.~\ref{fig:ablation} isolate the causal impact of each DSLAnet 1.2 modification. In DSLAnet 1.2, introducing raw straight-through clamping alone without loss rebalancing (\texttt{E1.3}) degrades reconstruction from 29.44 to 28.41~dB because unbalanced forward penalties amplify clipping saturation gradients. Restoring $\bar{\phi}_{\mathrm{int}}$ scaling alongside curvature regularization in DSLAnet 1.2 (\texttt{E1.4}, zero extra parameters) immediately recovers 29.68~dB and cuts SAM from $14.11^\circ$ to $12.39^\circ$. Transitioning DSLAnet 1.2 to BN-free prism-dilated blocks (\texttt{E2.2}) elevates SSIM from 0.8917 to 0.9154, while splitting the 12-block trunk into three GAP physics-feedback stages (\texttt{E2.3}) yields an immediate $+1.99$~dB jump in 400 epochs (31.45~dB, improving 700~nm by $+2.93$~dB). Extending DSLAnet 1.2 training to 800 epochs (\texttt{E2\_final\_800ep}, 13.95~GMACs) reaches \textbf{32.31~dB} ($256^2$) and \textbf{34.86~dB} ($512^2$) on \texttt{test\_12}, with near-identical generalization on strictly unseen \texttt{test\_11} (32.20~dB / 34.87~dB). Across the 12 sealed test scenes, DSLAnet 1.2 (\texttt{E2\_final\_800ep}) spans a sample mean $\pm$ std of $32.31 \pm 5.18$~dB ($\text{min}=24.49$~dB on \emph{beads}, $\text{median}=33.66$~dB, $\text{max}=39.68$~dB on \emph{fake and real lemon slices}).
+
+Per-wavelength curves in Fig.~\ref{fig:ablation}(b) confirm the CRF nullspace behavior predicted in Section~\ref{subsec:fwd_model}. Every feed-forward model peaks near 440--450~nm and 540--550~nm—matching maximum silicon CRF sensitivity—and declines toward 400~nm and 700~nm. Executing 200 zero-GT DSLAnet 1.2 TTFT steps (10.26~s/scene) lifts \texttt{test\_12} to \textbf{37.32 $\pm$ 4.60~dB} (min 28.20~dB \emph{cd}, median 37.09~dB, max 43.69~dB \emph{face}; 0.9569~SSIM, $6.38^\circ$~SAM) and strictly unseen \texttt{test\_11} to \textbf{37.41~dB}, recovering $+8.17$~dB at 700~nm (25.02 to 33.19~dB). Per-scene inspection of DSLAnet 1.2 further illuminates two physical edge cases: first, specular high-frequency textures such as \emph{beads} ($24.49\to31.20$~dB), \emph{cd} ($24.85\to28.20$~dB), and \emph{clay} ($25.08\to34.75$~dB) benefit strongly from TTFT yet remain harder than smooth surfaces like \emph{face} (43.69~dB); second, scenes dominated by near-zero background pixels such as \emph{Egyptian statue} score high global PSNR/SSIM (43.49~dB / 0.9872) alongside $13.11^\circ$ SAM because (\ref{eq:metrics}) averages angular noise across dark background spectra stabilized only by $+10^{-8}$.
+
+\subsection{Full 20-Model Depth and CAB Architecture Sweep}
+
+\begin{figure*}[t!]
+\centering
+\includegraphics[width=\textwidth]{fig_convergence_20models.png}
+\caption{Validation convergence across all 20 architectural variants (4 CAB configurations $\times$ 5 depths, 400 epochs, zero ground truth) on leak-free \texttt{val\_4} (4 scenes $\times$ 4 quadrants = 16 patches): (a) validation PSNR surpassing the legacy DSLAnet-1.1 reference (\texttt{train\_20}, in-sample on \texttt{val\_4}: 32.00~dB); (b) validation SAM converging smoothly without the deep-network collapse observed in DSLAnet-1.1.}
+\label{fig:convergence}
+\end{figure*}
+
+\begin{table*}[t!]
+\centering
+\caption{Complete 20-Model Ablation Sweep on Leak-Free CAVE Protocol (400 Epochs Each, \texttt{train\_16}, Zero GT, No TTFT)}
+\label{tab:sweep20}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lccccccccccc@{}}
+\toprule
+Variant & Blocks (Stg) & Params & Size (MiB) & GMACs ($256^2$) & \texttt{val\_4} & \texttt{test\_12} ($256^2$) & \texttt{test\_11} ($256^2$) & \texttt{test\_12} ($512^2$)$^\ast$ & SSIM ($256^2$) & SAM ($256^2$) & FPS ($256^2$) \\
+\midrule
+\texttt{baseline} & 4 (1)  & 76,673  & 0.292 & 4.85  & 30.87 & 29.51 & 29.53 & 32.33 & 0.9225 & 11.84$^\circ$ & 320.0 \\
+\texttt{baseline} & 8 (2)  & 141,062 & 0.538 & 9.02  & 32.37 & 31.00 & 30.91 & 33.69 & 0.9187 & 11.30$^\circ$ & 170.6 \\
+\texttt{baseline} & 12 (3) & 205,451 & 0.784 & 13.19 & 33.71 & 32.17 & 32.13 & 34.69 & 0.9258 & 10.37$^\circ$ & 109.6 \\
+\texttt{baseline} & 16 (4) & 269,840 & 1.029 & 17.37 & 34.08 & 32.64 & 32.66 & 35.08 & 0.9273 & 10.18$^\circ$ & 87.6  \\
+\textbf{\texttt{baseline}} & \textbf{20 (5)} & \textbf{334,229} & \textbf{1.275} & \textbf{21.54} & \textbf{35.03} & \textbf{33.33} & \textbf{33.35} & \textbf{35.65} & \textbf{0.9357} & \textbf{9.72$^\circ$} & 71.7--72.0$^\dagger$ \\
+\midrule
+\texttt{spatcab}  & 4 (1)  & 79,681  & 0.304 & 5.04  & 30.80 & 29.53 & 29.53 & 32.27 & 0.9216 & 11.86$^\circ$ & 247.7 \\
+\texttt{spatcab}  & 8 (2)  & 147,078 & 0.561 & 9.40  & 32.68 & 31.31 & 31.25 & 33.92 & 0.9208 & 11.02$^\circ$ & 128.0 \\
+\texttt{spatcab}  & 12 (3) & 214,475 & 0.818 & 13.76 & 33.60 & 32.09 & 32.06 & 34.67 & 0.9257 & 10.46$^\circ$ & 96.9  \\
+\texttt{spatcab}  & 16 (4) & 281,872 & 1.075 & 18.12 & 34.56 & 32.86 & 32.89 & 35.20 & 0.9317 & 10.06$^\circ$ & 73.2  \\
+\texttt{spatcab}  & 20 (5) & 349,269 & 1.332 & 22.48 & 34.14 & 32.63 & 32.59 & 34.95 & 0.9227 & 10.51$^\circ$ & 59.2  \\
+\midrule
+\texttt{speccab}  & 4 (1)  & 76,869  & 0.293 & 5.10  & 31.09 & 29.72 & 29.64 & 32.51 & 0.9258 & 11.70$^\circ$ & 232.3 \\
+\texttt{speccab}  & 8 (2)  & 141,454 & 0.540 & 9.52  & 32.54 & 31.40 & 31.33 & 34.00 & 0.9236 & 10.87$^\circ$ & 146.8 \\
+\textbf{\texttt{speccab}}  & \textbf{12 (3)} & \textbf{206,039} & \textbf{0.786} & \textbf{13.95} & \textbf{33.89} & \textbf{32.45} & \textbf{32.43} & \textbf{34.94} & \textbf{0.9302} & \textbf{10.20$^\circ$} & 100.0 \\
+\texttt{speccab}  & 16 (4) & 270,624 & 1.032 & 18.37 & 34.09 & 32.51 & 32.51 & 34.92 & 0.9296 & 10.19$^\circ$ & 75.6  \\
+\texttt{speccab}  & 20 (5) & 335,209 & 1.279 & 22.80 & 34.65 & 33.05 & 33.09 & 35.34 & 0.9301 & 9.92$^\circ$  & 60.3  \\
+\midrule
+\texttt{fullcab}  & 4 (1)  & 79,877  & 0.305 & 5.29  & 30.96 & 29.76 & 29.71 & 32.40 & 0.9218 & 11.81$^\circ$ & 232.3 \\
+\texttt{fullcab}  & 8 (2)  & 147,470 & 0.563 & 9.90  & 32.65 & 31.33 & 31.29 & 34.00 & 0.9236 & 10.94$^\circ$ & 120.5 \\
+\texttt{fullcab}  & 12 (3) & 215,063 & 0.820 & 14.52 & 33.36 & 31.91 & 31.86 & 34.43 & 0.9200 & 10.68$^\circ$ & 81.6  \\
+\texttt{fullcab}  & 16 (4) & 282,656 & 1.078 & 19.13 & 34.31 & 32.85 & 32.84 & 35.22 & 0.9298 & 10.03$^\circ$ & 64.6  \\
+\texttt{fullcab}  & 20 (5) & 350,249 & 1.336 & 23.74 & 35.01 & 33.23 & 33.25 & 35.50 & 0.9345 & 9.83$^\circ$  & 50.9  \\
+\bottomrule
+\end{tabular}%
+}\\[3pt]
+\parbox{\textwidth}{\scriptsize $^\ast$Full-frame $512^2$ quadrant sweeps in \texttt{sweep\_20models\_fortest.csv} were logged on \texttt{test\_12} (at $512^2$, \texttt{baseline\_20B} reaches 0.9483~SSIM and 12.24$^\circ$~SAM); Table~\ref{tab:causal_ablation} confirms $512^2$ agreement between \texttt{test\_12} and \texttt{test\_11} within $0.01$~dB ($34.86$ vs.\ $34.87$~dB). $^\dagger$Steady-state GPU throughput across \texttt{test\_11} (72.0~FPS, 13.89~ms) and quadrants (71.7~FPS, 13.96~ms); initial \texttt{test\_12} run logged 50.7~FPS (19.72~ms).}
+\end{table*}
+
+Table~\ref{tab:sweep20} and Fig.~\ref{fig:convergence} summarize all 20 DSLAnet 1.2 configurations spanning four context modules (\texttt{baseline}, \texttt{spatcab}, \texttt{speccab}, \texttt{fullcab}) across five depths ($B \in \{4,8,12,16,20\}$):
+\begin{enumerate}
+    \item \emph{Elimination of Deep-Model Collapse Under $<1.34$~MiB:} Every DSLAnet 1.2 variant from 76.7k parameters (0.292~MiB) to 350.2k parameters (1.336~MiB) converges monotonically. Across all DSLAnet 1.2 depths, adding blocks raises GAP feedback stages from 1 to 5, elevating \texttt{test\_12} PSNR from 29.51--29.76~dB at 4~blocks (232--320~FPS) to \textbf{33.33~dB} ($256^2$) and \textbf{35.65~dB} ($512^2$) for \texttt{baseline\_20B}. Even 4-block models (0.292~MiB, $\sim$5~GMACs) surpass 12-block DSLAnet-1.1 (29.29~dB).
+    \item \emph{Effectiveness of 18-Parameter \textnormal{\texttt{SpecCABFast}} at Moderate Depth:} For $B \le 12$, DSLAnet 1.2 \texttt{speccab} outperforms \texttt{baseline} consistently ($29.72$ vs.\ $29.51$~dB at 4B, $31.40$ vs.\ $31.00$~dB at 8B, and \textbf{32.45~dB} / $34.94$~dB at $512^2$ / 100.0~FPS at 12B versus 32.17~dB). At 20 blocks (5 GAP stages), repeated DSLAnet 1.2 physics-residual injections supply dense cross-band corrections, enabling \texttt{baseline\_20B} to match or slightly edge out \texttt{fullcab\_20B} ($33.33$ vs.\ $33.23$~dB) in clean conditions.
+    \item \emph{Consistent Unseen Generalization:} Across all 20 DSLAnet 1.2 runs, \texttt{test\_12} and strictly unseen \texttt{test\_11} agree within $\pm 0.09$~dB, confirming zero leakage overfitting.
+\end{enumerate}
+
+\subsection{External State-of-the-Art Comparison: Single- vs.\ Dual-Camera}
+
+\begin{figure*}[t!]
+\centering
+\includegraphics[width=\textwidth]{fig_pareto_efficiency.png}
+\caption{Parameter scaling and external Pareto frontier on CAVE: (a) Sealed \texttt{fortest} PSNR vs.\ parameters across all 20 DSLAnet 1.2 configurations and \texttt{E2\_final\_800ep}; (b) FP32 weight size (log scale; binary MiB vs.\ literature decimal MB$^\ast$) vs.\ CAVE PSNR at $256\times256$ evaluation parity contrasting single-camera supervised networks, audited dual-camera SIR-CNN regimes, DSLAnet-1.1, and DSLAnet 1.2.}
+\label{fig:pareto}
+\end{figure*}
+
+\begin{table*}[t!]
+\centering
+\caption{Comparison Against External Single-Camera and Dual-Camera Methods on CAVE ($^\ast$Literature Reported; $^\dagger$Audited Replication)}
+\label{tab:sota}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}llccccccccc@{}}
+\toprule
+Method & Sensor / Regime & GT? & Params & Size (MiB) & GMACs ($256^2$) & Speed / Time & PSNR (dB) $\uparrow$ & SSIM $\uparrow$ & SAM ($^\circ$ / rad) $\downarrow$ \\
+\midrule
+HSCNN$^\ast$ \cite{xiong2017hscnn,yamawaki2023lightweight} & Single-Cam Superv. & Yes & $\sim$81.8M (est.) & 312~MB$^\S$ & ---$^\ddagger$ & Feed-Fwd & 24.94 & 0.736 & 25.90$^\circ$ (0.452) \\
+HyperReconNet$^\ast$ \cite{wang2019hyperreconnet,yamawaki2023lightweight} & Single-Cam Superv. & Yes & --- & 581~MB$^\S$ & ---$^\ddagger$ & Feed-Fwd & 25.18 & 0.825 & 19.02$^\circ$ (0.332) \\
+DeepSSPrior$^\ast$ \cite{wang2019deepssprior,yamawaki2023lightweight} & Single-Cam Superv. & Yes & --- & 341~MB$^\S$ & ---$^\ddagger$ & Feed-Fwd & 25.48 & 0.825 & 18.56$^\circ$ (0.324) \\
+Yamawaki LWHRN$^\ast$ \cite{yamawaki2023lightweight} & Single-Cam DFHM & Yes & $\sim$11.0M (est.) & 42.0~MB$^\S$ & ---$^\ddagger$ & Feed-Fwd & 27.44 & 0.830 & 17.30$^\circ$ (0.302) \\
+Yamawaki LWHRN$^\dagger$ \cite{veracoechea2026recreating_yamawaki} & Single-Cam DFHM (20-Test) & Yes & 11.16M & 42.58 & 730.56 & Feed-Fwd & 24.72 (28.20 val) & 0.7765 & 18.82$^\circ$ (0.329) \\
+\midrule
+TwIST$^\ast$ \cite{bioucas2007twist,xie2022dual} & Dual-Cam Adapt.\ via \cite{xie2022dual} & Zero & --- & --- & --- & Iterative & 24.98 & 0.814 & 9.19$^\circ$ \\
+GAP-TV$^\ast$ \cite{yuan2016gaptv,xie2022dual} & Dual-Cam Adapt.\ via \cite{xie2022dual} & Zero & --- & --- & --- & Iterative & 26.13 & 0.839 & 8.71$^\circ$ \\
+Meng et al.$^\ast$ \cite{meng2021self,xie2022dual} & Dual-Cam Adapt.\ via \cite{xie2022dual} & Zero & --- & --- & --- & $\sim$1,800~s & 32.42 & 0.898 & 10.41$^\circ$ \\
+$\lambda$-Net$^\ast$ \cite{miao2019lambdanet,xie2022dual} & Dual-Cam Adapt.\ via \cite{xie2022dual} & Yes & --- & --- & --- & Real-Time & 31.13 & 0.892 & 17.55$^\circ$ \\
+HSCNN+$^\ast$ \cite{shi2018hscnnplus,xie2022dual} & Dual-Cam Adapt.\ via \cite{xie2022dual} & Yes & --- & --- & --- & Real-Time & 33.10 & 0.905 & 11.82$^\circ$ \\
+Xie SIR-CNN$^\ast$ (Strat.\ i) \cite{xie2022dual} & Dual-Cam HRNet (Paper) & Zero & 30.99M$^\dagger$ & 118.2$^\dagger$ & 176.79$^\dagger$ & $\sim$300~s & 43.88 & 0.961 & 9.05$^\circ$ \\
+Xie SIR-CNN$^\ast$ (Strat.\ ii) \cite{xie2022dual} & Dual-Cam HRNet (Paper) & Zero & 30.99M$^\dagger$ & 118.2$^\dagger$ & 176.79$^\dagger$ & Real-Time & 39.15 & 0.943 & 11.10$^\circ$ \\
+\midrule
+Xie SIR-CNN$^\dagger$ (Strat.\ i) \cite{veracoechea2026recreating_xie} & Untrained 1,500st (10-Test) & Zero & 30.99M & 118.21 & 176.79 & 208.3~s & \textbf{40.22} & \textbf{0.9708} & \textbf{5.38$^\circ$} (0.094) \\
+Xie SIR-CNN$^\dagger$ (Strat.\ ii+FT) \cite{veracoechea2026recreating_xie} & Pretrained + 300st BN-Frz & Zero & 30.99M & 118.21 & 176.79 & 41.3~s & 36.18 & 0.9247 & 5.89$^\circ$ (0.103) \\
+Xie SIR-CNN$^\dagger$ (Strat.\ ii FF) \cite{veracoechea2026recreating_xie} & CASSI-Only Feed-Fwd & Zero & 30.99M & 118.21 & 176.79 & 0.06~s & 27.52 (24.81$@512^2$) & 0.7933 & 12.74$^\circ$ (0.222) \\
+\midrule
+DSLAnet-1.1 (\texttt{E1.0}) & Dual-Cam ABAC (12B) & Zero & 197.3k & 0.753 & 12.89 & 19.4~ms$^\parallel$ & 29.29 (29.38 \texttt{t11}) & 0.8622 & 14.11$^\circ$ (0.246) \\
+DSLAnet 1.2 (\texttt{speccab\_4B}) & Dual-Cam 1-Stage (4B) & Zero & \textbf{76.9k} & \textbf{0.293} & \textbf{5.10} & \textbf{4.3~ms} & 29.72 (29.64 \texttt{t11}) & 0.9258 & 11.70$^\circ$ (0.204) \\
+DSLAnet 1.2 (\texttt{E2\_final\_800ep}) & Dual-Cam 3-Stage (12B) & Zero & 205.7k & 0.785 & 13.95 & 10.3--11.8~ms & 32.31 (32.20 \texttt{t11}) & 0.9236 & 10.30$^\circ$ (0.180) \\
+DSLAnet 1.2 (\texttt{baseline\_20B}) & Dual-Cam 5-Stage (20B) & Zero & 334.2k & 1.275 & 21.54 & 13.9--19.7~ms & 33.33 (33.35 \texttt{t11}) & 0.9357 & 9.72$^\circ$ (0.170) \\
+\textbf{DSLAnet 1.2 + TTFT (200st)} & Dual-Cam Closed-Loop & Zero & 205.7k & 0.785 & 13.95 & \textbf{10.26~s} & \textbf{37.32} (\textbf{37.41} \texttt{t11}) & \textbf{0.9569} & \textbf{6.38$^\circ$} (0.111) \\
+\bottomrule
+\end{tabular}%
+}\\[3pt]
+\parbox{\textwidth}{\scriptsize $^\ddagger$Yamawaki and Han \cite{yamawaki2023lightweight} report 87, 152, 89, and 49 GFLOPs at $48\times48$ training patch scale (for LWHRN, verified 51.4~GFLOPs at $48^2$ and 730.56~GMACs / 1,461.1~GFLOPs at $256^2$). $^\S$Literature-reported decimal MB sizes (parameters marked ``est.'' back-calculated from reported MB); all audited/DSLAnet rows use binary MiB ($1\text{ MiB}=2^{20}\text{ B}$). Canonical CAVE splits: \cite{yamawaki2023lightweight} 12/20, \cite{xie2022dual} 20/10, ours 16/4/12. $^\parallel$Executed with unconditional gradient checkpointing in \texttt{DSLAnet\_Universal}.}
+\end{table*}
+
+Table~\ref{tab:sota} and Fig.~\ref{fig:pareto}(b) position DSLAnet 1.2 against single-camera and dual-camera architectures while transparently distinguishing canonical CAVE partitions and unit conventions. Adapted baseline results in Table~\ref{tab:sota} (originally single-camera/RGB networks modified for dual-camera fusion) are reported from Xie et al.\ \cite{xie2022dual}.
+
+\smallskip\noindent\textbf{Quantifying the Dual-Camera Advantage Over Single-Camera Reconstruction:}
+In single-camera snapshot CS, spectral inversion relies solely on coded CASSI measurements without uncoded color constraints. On the CAVE dataset ablation study (Table~2), Yamawaki and Han \cite{yamawaki2023lightweight} reported 27.44~dB PSNR, 0.830~SSIM, and 0.302~rad SAM with a 42~MB SHB+SCAB lightweight model. Alongside this SHB+SCAB baseline, Yamawaki and Han \cite{yamawaki2023lightweight} benchmarked heavy supervised architectures including HSCNN \cite{xiong2017hscnn}, HyperReconNet \cite{wang2019hyperreconnet}, and DeepSSPrior \cite{wang2019deepssprior}. Our audited LWHRN replication \cite{veracoechea2026recreating_yamawaki} measures 42.58~MiB FP32 storage, reaching 28.20~dB peak validation and 24.72~dB mean across 20 CAVE test scenes (0.7765~SSIM, 0.3285~rad / $18.82^\circ$~SAM). In our DSLAnet 1.2 complexity profiler at $256^2$, LWHRN requires 11.16M parameters and 730.56~GMACs. Adding our auxiliary RGB branch and physics-feedback trunk, DSLAnet 1.2 (\texttt{E2\_final\_800ep}) raises $256^2$ recovery to 32.31~dB—improving by \textbf{$+4.87$~dB} over Yamawaki and Han's reported score and \textbf{$+7.59$~dB} over the audited 20-scene mean (\textbf{$+8.61$~dB} for \texttt{baseline\_20B} at 33.33~dB)—while shrinking weight size by \textbf{54.3$\times$} (0.785 vs.\ 42.58~MiB) and compute by \textbf{52.4$\times$} (13.95 vs.\ 730.56~GMACs) with \emph{zero ground truth}.
+
+\smallskip\noindent\textbf{Pareto Efficiency and Common 10-Scene Comparison Against SIR-CNN:}
+Contrasting against heavy dual-camera baselines exposes sharp latency-memory trade-offs. Xie et al.\ \cite{xie2022dual} built SIR-CNN on HRNet \cite{wang2020deep}, reporting 43.877~dB PSNR (0.961~SSIM, $9.052^\circ$~SAM) for untrained Strategy~(i) and 39.151~dB (0.943~SSIM, $11.097^\circ$~SAM) for Strategy~(ii). Under audited 10-scene execution \cite{veracoechea2026recreating_xie} using strict Eq.~4--5 physical losses without ground truth (30.99M params, 118.21~MiB), Strategy~(i) reaches 40.22~dB (0.9708~SSIM, $5.38^\circ$~SAM) in 208.29~s/scene, Strategy~(ii) with 300 BN-frozen fine-tuning steps achieves 36.18~dB ($5.89^\circ$~SAM) in 41.33~s/scene, and single-pass CASSI-only feed-forward inference drops to 27.52~dB (24.81~dB at $512^2$). In our DSLAnet 1.2 complexity profiler at $256^2$, SIR-CNN consumes 176.79~GMACs.
+
+To eliminate scene-composition differences across splits, we isolate the \textbf{common 10-scene unseen CAVE roster} shared by Xie et al.'s test set and our strictly unseen \texttt{test\_11} split (\emph{balloons} through \emph{fake and real food}). On this identical 10-scene roster, DSLAnet 1.2 instant recovery (\texttt{E2\_final\_800ep}) reaches \textbf{31.45 $\pm$ 5.07~dB} PSNR (0.9139~SSIM, $11.22^\circ$~SAM), outperforming audited CASSI-only feed-forward SIR-CNN by \textbf{$+3.93$~dB} ($+4.79$ to $+5.81$~dB at $256^2$ against \texttt{test\_12}) while using \textbf{150.7$\times$ fewer parameters} (205.7k vs.\ 30.99M) and \textbf{12.7$\times$ fewer MACs}. Under closed-loop adaptation on those same 10 unseen scenes, DSLAnet 1.2 + 200-step TTFT achieves \textbf{37.07 $\pm$ 4.93~dB} (0.9526~SSIM, $6.67^\circ$~SAM) in just \textbf{10.26~s/scene}—surpassing audited SIR-CNN Strategy~(ii) fine-tuning by \textbf{$+0.89$~dB} PSNR and $+0.0279$ SSIM in \textbf{4$\times$ less optimization time} (\textbf{37.32~dB} / $6.38^\circ$~SAM across full \texttt{test\_12}, $+1.14$~dB). Only when 118.21~MiB memory and $\sim$208~s/scene runtime are unconstrained does Strategy~(i) untrained optimization retain a $+3.15$~dB roster margin over DSLAnet 1.2 TTFT. Methodologically, each audited baseline retains its native forward evaluation protocol: DSLAnet 1.2 evaluates seeded \texttt{v1\_patch} crops, $\mathrm{seed}=42$ masks, and max-row-sum CRF scaling, whereas audited SIR-CNN evaluates centered $(128,128)$ crops, \texttt{mask\_plate[:256,:256]}, and unnormalized CRF. To gauge sensitivity to this spatial crop difference on locally staged \texttt{watercolors\_ms}, shifting DSLAnet 1.2 (\texttt{E2\_final\_800ep}) from \texttt{v1\_patch} $(153,191)$ to centered $(128,128)$ shifts reconstruction by $+0.20$~dB ($33.53 \to 33.73$~dB, SAM $2.68^\circ \to 2.58^\circ$).
+
+\subsection{Measurement Noise Robustness, Semi-Convergence, and Calibration Mismatch}
+\label{subsec:noise}
+
+\begin{figure*}[t!]
+\centering
+\includegraphics[width=\textwidth]{fig_noise_robustness.png}
+\caption{Additive White Gaussian Noise (AWGN) robustness on full uncropped $512\times512$ \texttt{watercolors\_ms} (4 unseen quadrants for \texttt{train\_16}, noise applied to both $Y_{\mathrm{CASSI}}$ and $Y_{\mathrm{RGB}}$ across $\mathrm{SNR}\in\{\infty,40,30,20,10\}$~dB): (a) DSLAnet 1.2 achieves up to $+9.38$~dB gain over DSLAnet-1.1 at 10~dB SNR; (b) 4-family mean trajectories uncover a depth-dependent semi-convergence crossover.}
+\label{fig:noise}
+\end{figure*}
+
+\begin{table*}[t!]
+\centering
+\caption{AWGN Noise Robustness on Unseen $512\times512$ \texttt{watercolors\_ms} (Mean Across 4 Quadrants: PSNR dB $\uparrow$ / SSIM $\uparrow$ / SAM $^\circ \downarrow$)}
+\label{tab:noise}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+Model (Blocks / Stages) & Clean ($\infty$~dB) & Light (40~dB SNR) & Moderate (30~dB SNR) & High (20~dB SNR) & Extreme (10~dB SNR) \\
+\midrule
+v1.1 \texttt{baseline\_12B} (12 / 1) & 30.20 / 0.8396 / 10.62$^\circ$ & 30.09 / 0.8283 / 11.24$^\circ$ & 29.17 / 0.7487 / 14.58$^\circ$ & 24.50 / 0.4669 / 23.35$^\circ$ & 15.56 / 0.1573 / 38.47$^\circ$ \\
+v1.1 \texttt{speccab\_16B} (16 / 1)  & 31.03 / 0.8740 / 9.59$^\circ$  & 30.95 / 0.8645 / 10.09$^\circ$ & 30.21 / 0.7914 / 12.69$^\circ$ & 25.55 / 0.5110 / 19.78$^\circ$ & 16.13 / 0.1827 / 33.21$^\circ$ \\
+v1.1 \texttt{fullcab\_20B} (20 / 1)  & 29.78 / 0.8516 / 10.22$^\circ$ & 29.71 / 0.8434 / 10.69$^\circ$ & 29.16 / 0.7791 / 13.36$^\circ$ & 25.44 / 0.5072 / 20.17$^\circ$ & 16.62 / 0.1733 / 32.47$^\circ$ \\
+\midrule
+v2 \texttt{spatcab\_4B} (4 / 1)      & 31.79 / 0.9503 / 7.04$^\circ$  & 31.78 / 0.9492 / 7.10$^\circ$  & 31.66 / 0.9389 / 7.54$^\circ$  & \textbf{30.64} / \textbf{0.8572} / \textbf{9.94$^\circ$} & \textbf{26.00} / \textbf{0.5563} / \textbf{16.31$^\circ$} \\
+v2 \texttt{speccab\_4B} (4 / 1)      & 32.49 / 0.9573 / 6.75$^\circ$  & 32.47 / 0.9554 / 6.84$^\circ$  & 32.26 / \textbf{0.9392} / \textbf{7.48$^\circ$}  & 30.62 / 0.8226 / 10.34$^\circ$ & 24.67 / 0.4758 / 16.67$^\circ$ \\
+v2 \texttt{speccab\_8B} (8 / 2)      & 33.81 / 0.9636 / 6.16$^\circ$  & 33.76 / 0.9607 / 6.36$^\circ$  & 33.33 / 0.9355 / 7.62$^\circ$  & 30.54 / 0.7772 / 11.92$^\circ$ & 23.29 / 0.4062 / 19.99$^\circ$ \\
+v2 \texttt{speccab\_12B} (12 / 3)    & 34.56 / 0.9677 / 5.79$^\circ$  & 34.48 / 0.9634 / 6.11$^\circ$  & \textbf{33.77} / 0.9288 / 7.91$^\circ$  & 29.98 / 0.7361 / 12.92$^\circ$ & 21.97 / 0.3557 / 21.39$^\circ$ \\
+v2 \texttt{E2\_final\_800ep} (12 / 3)& \textbf{34.75} / 0.9659 / \textbf{5.61$^\circ$} & \textbf{34.60} / 0.9589 / 6.15$^\circ$ & 33.46 / 0.9055 / 8.57$^\circ$ & 28.46 / 0.6564 / 14.48$^\circ$ & 19.85 / 0.2780 / 24.36$^\circ$ \\
+v2 \texttt{baseline\_20B} (20 / 5)   & 34.39 / \textbf{0.9712} / 5.63$^\circ$ & 34.26 / \textbf{0.9646} / 6.13$^\circ$ & 33.25 / 0.9141 / 8.52$^\circ$ & 28.64 / 0.6777 / 14.39$^\circ$ & 20.28 / 0.3033 / 24.05$^\circ$ \\
+v2 \texttt{fullcab\_20B} (20 / 5)    & 34.42 / 0.9701 / 5.85$^\circ$  & 34.28 / 0.9631 / 6.36$^\circ$  & 33.22 / 0.9101 / 8.75$^\circ$  & 28.49 / 0.6668 / 14.58$^\circ$ & 20.05 / 0.2953 / 24.40$^\circ$ \\
+\bottomrule
+\end{tabular}%
+}\\[3pt]
+\parbox{\textwidth}{\scriptsize Note: Table shows 3 DSLAnet-1.1 reference depths and 7 DSLAnet 1.2 representatives spanning 1--5 feedback stages plus clean/low-SNR winners (e.g.\ \texttt{baseline\_4B} scores 25.46~dB at 10~dB).}
+\end{table*}
+
+To characterize physical noise resilience on locally staged 31-band data ($N=1$ full $512\times512$ \texttt{watercolors\_ms} cube, strictly unseen across all \texttt{train\_16} models via four non-overlapping quadrants), we inject deterministic zero-mean AWGN ($\text{seed}=1234$) calibrated by SNR ($\mathrm{SNR}\in\{\infty,40,30,20,10\}$~dB) simultaneously into $Y_{\mathrm{CASSI}}$ and $Y_{\mathrm{RGB}}$. All 27 trained checkpoints are plotted as family trajectories in Fig.~\ref{fig:noise}, while Table~\ref{tab:noise} details 10 representative architectures (3 legacy DSLAnet-1.1 baselines plus 7 DSLAnet 1.2 checkpoints spanning 1--5 GAP stages, including clean and 10~dB winners).
+
+Two inverse-problem behaviors emerge. First, DSLAnet 1.2 lifts extreme-noise (10~dB SNR) fidelity by \textbf{$+9.38$~dB} over the strongest DSLAnet-1.1 baseline (\texttt{spatcab\_4B}: 26.00~dB vs.\ DSLAnet-1.1 \texttt{fullcab\_20B}: 16.62~dB) because bounded \texttt{tanh} FiLM modulation, \texttt{ste\_clamp01}, and BN-free residual scaling prevent noise explosion. Multi-seed verification in DSLAnet 1.2 over three random noise draws ($\text{seeds } 1234\text{--}1236$) confirms noise-realization variance is negligible ($<0.02$~dB): at 20 and 10~dB SNR, \texttt{E2\_final\_800ep} scores global stitched $28.11\pm0.01$~dB ($28.47\pm1.78$~dB across quadrants) and $19.50\pm0.002$~dB ($19.84\pm1.74$~dB quadrants), whereas \texttt{spatcab\_4B} achieves $30.40\pm0.01$~dB ($30.67\pm1.47$~dB) and $25.70\pm0.01$~dB ($26.00\pm1.59$~dB) (where global stitched $28.11$ and $30.40$~dB sit slightly below the 4-quadrant arithmetic means of $28.47$ and $30.67$~dB across 3 seeds, and $28.46$ / $30.64$~dB on seed~1234 in Table~\ref{tab:noise}, by Jensen's inequality whenever per-quadrant MSE varies spatially). Second, plotting all 4-family means of DSLAnet 1.2 against depth in Fig.~\ref{fig:noise}(b) uncovers classic \textbf{iterative semi-convergence}: in clean to moderate-noise regimes ($\mathrm{SNR}\ge 30$~dB), stacking 3--5 GAP feedback stages (12B--20B) tightens data consistency (\textbf{$+2.23$~dB} over 4B clean, $34.25$ vs.\ $32.02$~dB), whereas at $\mathrm{SNR}\le 20$~dB each unregularized GAP residual step (\ref{eq:gap_fb}) re-injects corrupted detector errors into latent features, dropping 5-stage models to $19.96$~dB mean at 10~dB SNR while 1-stage spatial filtering (\texttt{4B}) retains a $+5.20$~dB mean margin ($25.16$~dB).
+
+Finally, evaluating DSLAnet 1.2 optical calibration mismatch on the four quadrants reveals a sharp asymmetry between radiometric and geometric errors: injecting multiplicative CRF gain noise $\tilde{\mathbf{R}} = \mathbf{R}\odot(1+\delta)$, $\delta \sim \mathcal{N}(0,\sigma_{\mathrm{CRF}}^2)$ degrades \texttt{E2\_final\_800ep} by just $0.02 / 0.09 / 0.18$~dB ($34.75\pm2.04 \to 34.73 / 34.66 / 34.57$~dB, SAM $5.61^\circ\to 5.68^\circ$) and \texttt{spatcab\_4B} by $0.01 / 0.03 / 0.07$~dB ($31.79 \to 31.72$~dB) across $\sigma_{\mathrm{CRF}}\in\{1\%,3\%,5\%\}$. Conversely, in DSLAnet 1.2, a 1-pixel horizontal beamsplitter misregistration of $Y_{\mathrm{RGB}}$ drops \texttt{E2\_final\_800ep} by $-6.16$~dB ($28.59\pm0.95$~dB, SAM $6.74^\circ$) and \texttt{spatcab\_4B} by $-3.23$~dB ($28.56\pm1.04$~dB, SAM $7.25^\circ$), confirming that sub-pixel spatial registration matters far more than moderate CRF calibration drift.
+
+\subsection{Pointwise Spectral Signatures and Unseen Spatial Reconstructions}
+
+\begin{figure*}[t!]
+\centering
+\includegraphics[width=\textwidth]{fig_spectral_signatures.png}
+\caption{Pointwise spectral signature fidelity across 400--700~nm at five pigment locations (\texttt{P1}--\texttt{P5}) inside the deterministic seeded $256\times256$ \texttt{watercolors\_ms} crop (\texttt{v1\_patch} $(153,191)$, unseen by DSLAnet 1.2): DSLAnet 1.2 (\texttt{E2}: 33.53~dB / $2.68^\circ$; \texttt{20B}: 33.04~dB / $2.93^\circ$) and canonical 200-step zero-GT TTFT ($\mathrm{lr}=10^{-4}$: 36.33~dB / $1.98^\circ$) suppress DSLAnet-1.1's sawtooth oscillations (28.34~dB / $4.47^\circ$).}
+\label{fig:spectra}
+\end{figure*}
+
+\begin{figure*}[t!]
+\centering
+\includegraphics[width=\textwidth]{fig_visual_comparison.png}
+\caption{Canonical 200-step TTFT ($\mathrm{lr}=10^{-4}$) qualitative comparison across two genuinely unseen \texttt{test\_11} scenes (\emph{balloons} and \emph{fake and real food}, \texttt{v1\_patch} $256\times256$) at exact 400, 550, and 700~nm wavelengths. Band-wise PSNR is annotated above each panel, illustrating complete removal of DSLAnet-1.1 striping and sharp 700~nm recovery ($+13.94$~dB on \emph{balloons} and $+10.28$~dB on \emph{fake and real food}).}
+\label{fig:visual}
+\end{figure*}
+
+Fig.~\ref{fig:spectra} inspects pointwise spectral signatures (\texttt{P1}--\texttt{P5}, 400--700~nm) inside the seeded $256\times256$ \texttt{watercolors\_ms} crop ($(153,191)$, unseen by DSLAnet 1.2) using exact canonical 200-step zero-GT TTFT ($\mathrm{lr}=10^{-4}\to 10^{-5}$). Patch fidelity advances monotonically from DSLAnet-1.1's 28.34~dB / $4.47^\circ$ through \texttt{E2} instant's 33.53~dB / $2.68^\circ$ and \texttt{baseline\_20B}'s 33.04~dB / $2.93^\circ$ to \textbf{36.33~dB / 1.98$^\circ$} (0.9763~SSIM). Across all five sampled pigments, 200-step TTFT reduces local SAM monotonically relative to both DSLAnet-1.1 and its instant \texttt{E2} initialization: \texttt{P1} drops $4.20^\circ \to 2.18^\circ \to 1.77^\circ$, \texttt{P2} $6.50^\circ \to 3.83^\circ \to 2.67^\circ$, dark low-reflectance region \texttt{P3} $11.57^\circ \to 8.05^\circ \to 7.12^\circ$, \texttt{P4} $4.17^\circ \to 2.15^\circ \to 1.67^\circ$, and \texttt{P5} $4.51^\circ \to 2.54^\circ \to 2.45^\circ$ (while unadapted 5-stage \texttt{baseline\_20B} slightly edges out \texttt{E2}+TTFT locally only at \texttt{P2} $2.65^\circ$ and \texttt{P5} $2.28^\circ$). DSLAnet-1.1 exhibits periodic sawtooth oscillations from over-smoothing and scale skew, whereas DSLAnet 1.2 preserves smooth absorption transitions and accurate far-red slopes.
+
+Fig.~\ref{fig:visual} complements this spectral profile with qualitative spatial reconstructions from our canonical 200-step GPU TTFT benchmark across two strictly unseen \texttt{test\_11} scenes at 400, 550, and 700~nm. On \emph{balloons}, global fidelity advances from 30.33~dB / $9.82^\circ$ (DSLAnet-1.1) to 33.79~dB / $6.58^\circ$ (DSLAnet 1.2 instant) and \textbf{40.33~dB / 3.70$^\circ$} (+TTFT), lifting 400~nm ($27.6 \to 29.9 \to 36.1$~dB), 550~nm ($34.4 \to 40.9 \to 46.6$~dB), and weak-CRF 700~nm ($25.7 \to 27.4 \to 39.7$~dB). Similarly, on \emph{fake and real food}, DSLAnet 1.2 fidelity progresses from 29.78~dB / $19.20^\circ$ to 34.85~dB / $8.50^\circ$ and \textbf{37.76~dB / 7.01$^\circ$}, lifting 400~nm ($28.3 \to 33.2 \to 34.8$~dB), 550~nm ($35.0 \to 42.1 \to 42.9$~dB), and 700~nm ($22.2 \to 29.2 \to 32.4$~dB) while eliminating coded-mask striping artifacts.
+
+\subsection{Limitations and Future Work}
+Four scope boundaries define clear engineering next steps. First, our experiments evaluate 31-band CAVE laboratory scenes under a single training seed ($\mathrm{seed}=42$), and local AWGN/mismatch diagnostics examine one full 31-band $512\times512$ cube (\texttt{watercolors\_ms}) rather than all 12 test scenes; multi-seed training variance alongside cross-dataset evaluation on 28-band KAIST and outdoor ICVL scenes remains to be quantified. Second, real beamsplitter optical bench validation—incorporating measured sub-pixel spatial registration tolerances (motivated by our 1-pixel shift finding) and wavelength-dependent point-spread functions—is planned for hardware prototyping. Third, the DSLAnet 1.2 semi-convergence crossover in Section~\ref{subsec:noise} motivates a lightweight SNR estimator gating early exit at Stage~1--2 so one deployable checkpoint spans both clean high-accuracy recovery and severe 10~dB noise resilience. Finally, augmenting (\ref{eq:loss}) with heteroscedastic Poisson shot noise alongside read noise can refine TTFT under photon-starved conditions.
+
+\FloatBarrier
+
+\section{Conclusion}
+We presented \textbf{DSLAnet 1.2}, a self-supervised dual-camera SD-CASSI reconstruction architecture engineered from compressive sensing and signal-processing principles inside a strict sub-megabyte footprint (0.29--1.34~MiB in FP32). By combining mask-aware $1\times31$ horizontal prism demixing, BN-free prism-dilated dual-branch blocks with 18-parameter Toeplitz spectral FIR filtering, multi-stage GAP residual feedback, and variance-balanced physical consistency with straight-through reflectance bounding, DSLAnet 1.2 eliminates deep-network collapse without ground-truth cubes. Across our leak-free CAVE protocol, the 0.785~MiB DSLAnet 1.2 core improves sealed instant reconstruction by $+3.02$~dB ($32.31$~dB at 85.1--96.7~FPS; $34.86$~dB at $512^2$), outperforms an audited single-camera LWHRN baseline by up to $+8.61$~dB with $54.3\times$ fewer parameters and $52.4\times$ fewer MACs, outperforms audited CASSI-only feed-forward SIR-CNN by $+3.93$~dB on the common 10-scene unseen CAVE roster ($+4.79$ to $+5.81$~dB at $256^2$ and up to $+10.84$~dB at $512^2$ across canonical splits) with $150.7\times$ fewer parameters, achieves 37.32~dB ($6.38^\circ$~SAM) via 10.26~s TTFT (surpassing 300-step SIR-CNN fine-tuning on identical scenes in $4\times$ less time), and advances 10~dB SNR noise resilience by $+9.38$~dB alongside an actionable semi-convergence and geometric-alignment sensitivity trade-off.
+
+\IEEEtriggeratref{39}
+\bibliographystyle{IEEEtran}
+\bibliography{fuentes/referencias}
+
+\end{document}

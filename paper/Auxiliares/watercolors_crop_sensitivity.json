@@ -1,0 +1,21 @@
+{
+  "scene": "watercolors_ms",
+  "v1_patch_coords": [
+    153,
+    191
+  ],
+  "centered_coords": [
+    128,
+    128
+  ],
+  "v1_patch_153_191": {
+    "psnr_db": 33.5274,
+    "sam_deg": 2.6844
+  },
+  "centered_128_128": {
+    "psnr_db": 33.7302,
+    "sam_deg": 2.5777
+  },
+  "delta_centered_minus_v1_patch_db": 0.2028,
+  "delta_centered_minus_v1_patch_sam_deg": -0.1067
+}
